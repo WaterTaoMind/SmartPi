@@ -1,0 +1,1638 @@
+/* ==========================================================================
+   LLM Chat — Design System
+   --------------------------------------------------------------------------
+   Principles:
+   - Content-first, restrained, native to Obsidian (all colors via theme vars)
+   - Three message forms are instantly distinguishable:
+       Q&A bubbles · Agent run card · Council debate card
+   - No hardcoded brand colors; depth comes from borders & subtle surfaces
+   ========================================================================== */
+
+:root {
+  /* Layout */
+  --llm-radius-lg: 14px;
+  --llm-radius-md: 10px;
+  --llm-radius-sm: 7px;
+  --llm-space: 16px;
+  --llm-space-sm: 8px;
+
+  /* Motion */
+  --llm-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --llm-dur: 160ms;
+
+  /* Depth — neutral, theme-agnostic shadows */
+  --llm-shadow-menu: 0 4px 16px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.08);
+}
+
+/* Accent channels.
+   NOTE: declared on body (not :root) because Obsidian defines theme
+   variables on body — a :root-level var(--interactive-accent-rgb)
+   reference cannot resolve them. */
+body {
+  --llm-accent-soft: rgba(var(--interactive-accent-rgb), 0.10);
+  --llm-accent-softer: rgba(var(--interactive-accent-rgb), 0.06);
+  --llm-accent-line: rgba(var(--interactive-accent-rgb), 0.35);
+}
+
+.llm-progress-message {
+  /* Per-run accent: Agent = theme accent (Council overrides to blue) */
+  --llm-run-accent: var(--interactive-accent);
+  --llm-run-accent-rgb: var(--interactive-accent-rgb);
+}
+
+/* ==========================================================================
+   View container
+   ========================================================================== */
+
+.llm-chat-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 12px;
+  background: var(--background-primary);
+}
+
+.llm-chat-container {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  gap: 12px;
+  /* Ensure dropdowns/popups are not clipped */
+  overflow: visible;
+}
+
+/* ==========================================================================
+   Chat history
+   ========================================================================== */
+
+.llm-chat-history {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px 4px 8px 0;
+  scroll-behavior: smooth;
+}
+
+.llm-chat-history::-webkit-scrollbar {
+  width: 8px;
+}
+
+.llm-chat-history::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.llm-chat-history::-webkit-scrollbar-thumb {
+  background: var(--background-modifier-border);
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.llm-chat-history::-webkit-scrollbar-thumb:hover {
+  background: var(--text-faint);
+  background-clip: content-box;
+  border: 2px solid transparent;
+}
+
+::selection {
+  background: rgba(var(--interactive-accent-rgb), 0.22);
+}
+
+/* ==========================================================================
+   Messages — shared structure
+   DOM: .llm-chat-message > .llm-chat-content > (.llm-chat-icon) + (.llm-chat-text)
+                            > .llm-message-actions
+   ========================================================================== */
+
+.llm-chat-message {
+  margin-bottom: 20px;
+  animation: llm-message-in 240ms var(--llm-ease) backwards;
+}
+
+@keyframes llm-message-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.llm-chat-content {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+/* Avatar */
+.llm-chat-icon {
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--llm-radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+}
+
+.llm-chat-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.llm-chat-assistant-message .llm-chat-icon {
+  background: var(--llm-accent-soft);
+  border-color: transparent;
+  color: var(--interactive-accent);
+}
+
+/* Message body */
+.llm-chat-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-normal);
+}
+
+.llm-chat-text > :first-child {
+  margin-top: 0;
+}
+
+.llm-chat-text > :last-child {
+  margin-bottom: 0;
+}
+
+/* --- Markdown typography (scoped to message bodies) --- */
+.llm-chat-text p {
+  margin: 0 0 10px 0;
+}
+
+.llm-chat-text p:last-child {
+  margin-bottom: 0;
+}
+
+.llm-chat-text h1,
+.llm-chat-text h2,
+.llm-chat-text h3,
+.llm-chat-text h4 {
+  margin: 16px 0 8px 0;
+  line-height: 1.35;
+  font-weight: 650;
+}
+
+.llm-chat-text h1:first-child,
+.llm-chat-text h2:first-child,
+.llm-chat-text h3:first-child {
+  margin-top: 4px;
+}
+
+.llm-chat-text h1 { font-size: 1.35em; }
+.llm-chat-text h2 { font-size: 1.2em; }
+.llm-chat-text h3 { font-size: 1.1em; }
+.llm-chat-text h4 { font-size: 1em; }
+
+.llm-chat-text ul,
+.llm-chat-text ol {
+  margin: 6px 0 10px 0;
+  padding-left: 22px;
+}
+
+.llm-chat-text li {
+  margin: 3px 0;
+}
+
+.llm-chat-text li::marker {
+  color: var(--text-faint);
+}
+
+.llm-chat-text a {
+  color: var(--text-accent);
+  text-decoration: none;
+}
+
+.llm-chat-text a:hover {
+  text-decoration: underline;
+}
+
+.llm-chat-text hr {
+  border: none;
+  border-top: 1px solid var(--background-modifier-border);
+  margin: 14px 0;
+}
+
+.llm-chat-text blockquote {
+  margin: 10px 0;
+  padding: 2px 0 2px 12px;
+  border-left: 2px solid var(--interactive-accent);
+  color: var(--text-muted);
+  background: transparent;
+}
+
+.llm-chat-text table {
+  border-collapse: collapse;
+  margin: 10px 0;
+  font-size: 13px;
+  width: 100%;
+}
+
+.llm-chat-text th,
+.llm-chat-text td {
+  border: 1px solid var(--background-modifier-border);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.llm-chat-text th {
+  background: var(--background-secondary);
+  font-weight: 600;
+}
+
+/* --- Code --- */
+.llm-chat-text code {
+  font-family: var(--font-monospace);
+  font-size: 0.86em;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 5px;
+  padding: 1px 5px;
+}
+
+.llm-chat-text pre {
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-md);
+  padding: 12px 14px;
+  overflow-x: auto;
+  margin: 10px 0;
+}
+
+.llm-chat-text pre code {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+/* ==========================================================================
+   User message — right-aligned accent bubble
+   ========================================================================== */
+
+.llm-chat-user-message .llm-chat-content {
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 0;
+}
+
+.llm-chat-user-message .llm-chat-icon {
+  display: none;
+}
+
+.llm-chat-user-message .llm-chat-text {
+  flex: 0 1 auto;
+  max-width: 85%;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-radius: var(--llm-radius-lg);
+  border-bottom-right-radius: 4px;
+  padding: 9px 14px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.llm-chat-user-message .llm-chat-text a {
+  color: var(--text-on-accent);
+  text-decoration: underline;
+}
+
+.llm-chat-user-message .llm-chat-text code {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: transparent;
+  color: inherit;
+}
+
+.llm-chat-user-message .llm-message-actions {
+  justify-content: flex-end;
+}
+
+/* ==========================================================================
+   Assistant message — document-style, full width
+   ========================================================================== */
+
+.llm-chat-assistant-message .llm-chat-content {
+  max-width: 100%;
+}
+
+.llm-chat-assistant-message .llm-chat-text {
+  padding-top: 2px;
+}
+
+.llm-chat-assistant-message .llm-message-actions {
+  padding-left: 36px; /* avatar 26 + gap 10 */
+  justify-content: flex-start;
+}
+
+/* ==========================================================================
+   Message actions — quiet until hovered (progress cards stay visible)
+   ========================================================================== */
+
+.llm-message-actions {
+  display: flex;
+  gap: 2px;
+  margin-top: 6px;
+  opacity: 0;
+  transition: opacity var(--llm-dur) ease;
+}
+
+.llm-chat-message:hover .llm-message-actions,
+.llm-chat-message:focus-within .llm-message-actions,
+.llm-progress-message .llm-message-actions {
+  opacity: 1;
+}
+
+.llm-block-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  transition: background var(--llm-dur) ease, color var(--llm-dur) ease;
+  box-shadow: none;
+}
+
+.llm-block-action:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.llm-block-action:active {
+  transform: none;
+}
+
+.llm-block-action.copied {
+  color: var(--text-success);
+}
+
+.llm-block-action svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* ==========================================================================
+   Run cards — Agent & Council progress messages
+   ========================================================================== */
+
+.llm-progress-message {
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-lg);
+  padding: 0;
+  overflow: hidden;
+  position: relative;
+}
+
+.llm-council-progress {
+  --llm-run-accent: var(--color-blue, var(--interactive-accent));
+  --llm-run-accent-rgb: var(--color-blue-rgb, var(--interactive-accent-rgb));
+}
+
+/* Animated beam along the top edge while the run is in flight */
+.llm-progress-message::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(var(--llm-run-accent-rgb), 0.7) 50%,
+    transparent 100%
+  );
+  background-size: 200% 100%;
+  animation: llm-run-beam 1.6s linear infinite;
+}
+
+.llm-progress-message.llm-progress-complete::before {
+  animation: none;
+  background: rgba(var(--llm-run-accent-rgb), 0.5);
+}
+
+@keyframes llm-run-beam {
+  from { background-position: 200% 0; }
+  to { background-position: -200% 0; }
+}
+
+/* Bare header hidden by default; only shown inside an active .llm-progress-message.
+   Chat-mode streaming renders no header at all (lightweight thinking state);
+   finalized chat messages lose .llm-progress-message, so this base rule applies again. */
+.llm-progress-header {
+  display: none;
+}
+
+.llm-progress-message .llm-progress-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.llm-progress-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.llm-progress-badge::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--llm-run-accent);
+  animation: llm-dot-pulse 1.4s ease-in-out infinite;
+}
+
+.llm-progress-complete .llm-progress-badge::before {
+  animation: none;
+  background: var(--text-success);
+}
+
+@keyframes llm-dot-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.8); }
+}
+
+/* Card body */
+.llm-progress-message .llm-chat-content {
+  padding: 12px 14px 14px;
+}
+
+.llm-progress-message .llm-chat-icon {
+  display: none;
+}
+
+.llm-progress-message .llm-chat-text {
+  background: transparent;
+  border: none;
+  padding: 0;
+  box-shadow: none;
+}
+
+.llm-progress-text {
+  font-family: var(--font-interface);
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--text-normal);
+  white-space: pre-wrap; /* Preserve \n during streaming */
+}
+
+/* Streaming caret while the run is live */
+.llm-progress-message:not(.llm-progress-complete) .llm-progress-text::after {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-left: 2px;
+  vertical-align: -2px;
+  border-radius: 1.5px;
+  background: var(--llm-run-accent);
+  animation: llm-caret-blink 1s steps(2, start) infinite;
+}
+
+@keyframes llm-caret-blink {
+  50% { opacity: 0; }
+}
+
+/* Collapsible reasoning blocks inside runs */
+.llm-progress-text details {
+  margin: 8px 0;
+  padding: 8px 12px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-sm);
+}
+
+.llm-progress-text summary {
+  cursor: pointer;
+  font-weight: 550;
+  font-size: 12.5px;
+  color: var(--text-accent);
+  list-style-position: inside;
+}
+
+.llm-progress-text summary:hover {
+  color: var(--text-accent-hover);
+}
+
+/* --- Final result section (embedded in run card) --- */
+.llm-final-result-section {
+  margin-top: 14px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-left: 3px solid var(--text-success);
+  border-radius: var(--llm-radius-md);
+  padding: 12px 14px;
+  white-space: normal; /* Counter pre-wrap inheritance */
+}
+
+.llm-final-result-header {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--text-success);
+  margin-bottom: 8px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+}
+
+.llm-final-result-content {
+  font-size: 14px;
+  line-height: 1.65;
+  color: var(--text-normal);
+}
+
+/* Council: final answer accent matches the debate color */
+.llm-council-progress .llm-final-result-section {
+  border-left-color: var(--llm-run-accent);
+}
+
+.llm-council-progress .llm-final-result-header {
+  color: var(--llm-run-accent);
+}
+
+/* Action rows embedded in run cards */
+.llm-progress-message .llm-message-actions {
+  margin-top: 8px;
+}
+
+.llm-progress-message > .llm-message-actions {
+  padding: 0 14px 12px;
+}
+
+/* Complete-response footer row (label supplied per call-site via data-label) */
+.llm-complete-response-actions {
+  border-top: 1px solid var(--background-modifier-border);
+  padding-top: 10px;
+}
+
+.llm-complete-response-actions[data-label]::before {
+  content: attr(data-label);
+  display: block;
+  width: 100%;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+  margin-bottom: 4px;
+}
+
+/* ==========================================================================
+   Run-card extras: images, validation, workflow button
+   ========================================================================== */
+
+.llm-chat-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.llm-chat-image-container {
+  position: relative;
+}
+
+.llm-chat-image {
+  display: block;
+  max-width: 240px;
+  max-height: 240px;
+  border-radius: var(--llm-radius-md);
+  border: 1px solid var(--background-modifier-border);
+  cursor: zoom-in;
+  transition: transform var(--llm-dur) var(--llm-ease),
+              box-shadow var(--llm-dur) ease;
+}
+
+.llm-chat-image:hover {
+  transform: translateY(-1px);
+  box-shadow: var(--llm-shadow-menu);
+}
+
+.llm-image-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity var(--llm-dur) ease;
+}
+
+.llm-chat-image-container:hover .llm-image-actions {
+  opacity: 1;
+}
+
+.llm-image-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.15);
+  transition: color var(--llm-dur) ease, border-color var(--llm-dur) ease;
+}
+
+.llm-image-action:hover {
+  color: var(--text-normal);
+  border-color: var(--interactive-accent);
+}
+
+.llm-image-action.copied {
+  color: var(--text-success);
+}
+
+.llm-image-action svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Image lightbox */
+.llm-image-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--background-modifier-cover);
+  animation: llm-fade-in 150ms ease;
+}
+
+@keyframes llm-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.llm-image-modal-content {
+  position: relative;
+  max-width: 92vw;
+  max-height: 92vh;
+  animation: llm-message-in 200ms var(--llm-ease);
+}
+
+.llm-image-modal-img {
+  max-width: 92vw;
+  max-height: 92vh;
+  border-radius: var(--llm-radius-lg);
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.4);
+}
+
+.llm-image-modal-close {
+  position: absolute;
+  top: -12px;
+  right: -12px;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-muted);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--llm-shadow-menu);
+  transition: color var(--llm-dur) ease, border-color var(--llm-dur) ease;
+}
+
+.llm-image-modal-close:hover {
+  color: var(--text-normal);
+  border-color: var(--interactive-accent);
+}
+
+/* Validation badges */
+.llm-validation-indicator {
+  margin-top: 8px;
+}
+
+.llm-validation-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 550;
+  padding: 3px 9px;
+  border-radius: 99px;
+  border: 1px solid transparent;
+}
+
+.llm-validation-badge svg {
+  width: 12px;
+  height: 12px;
+}
+
+.llm-validation-fixed,
+.llm-validation-ok {
+  background: rgba(var(--color-green-rgb, var(--interactive-accent-rgb)), 0.12);
+  border-color: rgba(var(--color-green-rgb, var(--interactive-accent-rgb)), 0.3);
+  color: var(--color-green, var(--text-success));
+}
+
+.llm-validation-applied {
+  background: var(--llm-accent-soft);
+  border-color: var(--llm-accent-line);
+  color: var(--interactive-accent);
+}
+
+/* Workflow save button (migrated from TS-injected styles) */
+.llm-workflow-save-button.loading {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.llm-workflow-save-button.success {
+  color: var(--text-success) !important;
+}
+
+.llm-workflow-save-button.error {
+  color: var(--text-error) !important;
+}
+
+.llm-workflow-save-button.loading svg {
+  animation: llm-spin 1s linear infinite;
+}
+
+@keyframes llm-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+.llm-workflow-save-button.success,
+.llm-workflow-save-button.error {
+  animation: llm-pop 260ms var(--llm-ease);
+}
+
+@keyframes llm-pop {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.15); }
+  100% { transform: scale(1); }
+}
+
+/* ==========================================================================
+   Input area
+   ========================================================================== */
+
+.llm-unified-input-container {
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-lg);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: border-color var(--llm-dur) ease, box-shadow var(--llm-dur) ease;
+}
+
+.llm-unified-input-container:focus-within {
+  border-color: var(--interactive-accent);
+  box-shadow: 0 0 0 1px var(--interactive-accent);
+  outline: none;
+}
+
+/* --- Function pills --- */
+.llm-function-pills-container {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-bottom: 2px;
+}
+
+.llm-function-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 99px;
+  padding: 3px 11px;
+  font-size: 11.5px;
+  font-weight: 550;
+  color: var(--text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  box-shadow: none;
+  transition: color var(--llm-dur) ease,
+              border-color var(--llm-dur) ease,
+              background var(--llm-dur) ease;
+}
+
+.llm-function-pill:hover {
+  color: var(--text-normal);
+  border-color: var(--text-faint);
+  background: transparent;
+}
+
+.llm-function-pill.active {
+  background: var(--llm-accent-soft);
+  border-color: var(--llm-accent-line);
+  color: var(--interactive-accent);
+}
+
+.llm-function-pill.disabled {
+  opacity: 0.5;
+}
+
+/* MCP status pill: leading status dot */
+.mcp-status-pill::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-faint);
+}
+
+.mcp-status-pill.mcp-connected {
+  color: var(--text-success);
+  border-color: rgba(var(--color-green-rgb, var(--interactive-accent-rgb)), 0.3);
+  background: rgba(var(--color-green-rgb, var(--interactive-accent-rgb)), 0.08);
+}
+
+.mcp-status-pill.mcp-connected::before {
+  background: var(--color-green, var(--text-success));
+}
+
+.mcp-status-pill.mcp-disconnected {
+  color: var(--text-muted);
+}
+
+.mcp-status-pill.mcp-disconnected::before {
+  background: var(--text-error);
+}
+
+/* --- Textarea --- */
+.llm-textarea-container {
+  flex: 1;
+  position: relative;
+}
+
+.llm-unified-prompt-input {
+  width: 100%;
+  background: transparent;
+  border: none;
+  outline: none;
+  resize: none;
+  font-family: var(--font-interface);
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--text-normal);
+  padding: 6px 2px;
+  overflow-y: auto;
+  min-height: 24px;
+}
+
+.llm-unified-prompt-input::placeholder {
+  color: var(--text-faint);
+  transition: color var(--llm-dur) ease;
+}
+
+.llm-unified-prompt-input:focus::placeholder {
+  color: var(--text-faint);
+  opacity: 0.7;
+}
+
+.llm-unified-prompt-input.drag-over {
+  background: var(--llm-accent-softer);
+  border-radius: var(--llm-radius-sm);
+  outline: 1.5px dashed var(--interactive-accent);
+  outline-offset: -6px;
+}
+
+.llm-unified-prompt-input::-webkit-scrollbar {
+  width: 4px;
+}
+
+.llm-unified-prompt-input::-webkit-scrollbar-thumb {
+  background: var(--background-modifier-border);
+  border-radius: 2px;
+}
+
+/* --- Controls row --- */
+.llm-controls-container {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px solid var(--background-modifier-border);
+  position: relative;
+  z-index: 10;
+  overflow: visible;
+}
+
+/* --- Mode selector (Chat / Agent / Council) --- */
+.llm-mode-selector {
+  position: relative;
+  margin-right: auto; /* Push model selector & send button right */
+}
+
+.llm-mode-current {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 10px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--llm-radius-sm);
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 550;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background var(--llm-dur) ease, color var(--llm-dur) ease;
+}
+
+.llm-mode-current:hover,
+.llm-mode-current[aria-expanded="true"] {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.llm-mode-current .llm-mode-icon {
+  display: flex;
+  align-items: center;
+  color: var(--interactive-accent);
+}
+
+.llm-mode-current .llm-mode-icon svg {
+  width: 14px;
+  height: 14px;
+}
+
+.llm-mode-label {
+  white-space: nowrap;
+  line-height: 1.2;
+}
+
+.llm-mode-arrow {
+  display: flex;
+  align-items: center;
+  color: var(--text-faint);
+  transition: transform var(--llm-dur) var(--llm-ease);
+}
+
+.llm-mode-current[aria-expanded="true"] .llm-mode-arrow {
+  transform: rotate(180deg);
+}
+
+.llm-mode-dropdown {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 0;
+  min-width: 148px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-md);
+  box-shadow: var(--llm-shadow-menu);
+  padding: 4px;
+  z-index: 100;
+  animation: llm-menu-in 140ms var(--llm-ease);
+}
+
+@keyframes llm-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.llm-mode-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 10px;
+  background: transparent;
+  border: none;
+  border-radius: var(--llm-radius-sm);
+  color: var(--text-normal);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  box-shadow: none;
+  transition: background var(--llm-dur) ease;
+}
+
+.llm-mode-option:hover {
+  background: var(--background-modifier-hover);
+}
+
+.llm-mode-option .llm-mode-icon {
+  display: flex;
+  align-items: center;
+  color: var(--text-muted);
+}
+
+.llm-mode-option:hover .llm-mode-icon {
+  color: var(--interactive-accent);
+}
+
+.llm-mode-option .llm-mode-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+/* --- Model selector (native select, refined) --- */
+.llm-model-selector {
+  max-width: 150px;
+  padding: 5px 8px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--llm-radius-sm);
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background var(--llm-dur) ease, color var(--llm-dur) ease;
+}
+
+.llm-model-selector:hover {
+  background: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.llm-model-selector:focus {
+  outline: none;
+  border-color: var(--interactive-accent);
+  color: var(--text-normal);
+}
+
+.llm-model-selector option {
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 13px;
+}
+
+/* --- Send button --- */
+.llm-unified-send-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  flex: 0 0 auto;
+  background: var(--interactive-accent);
+  border: none;
+  border-radius: var(--llm-radius-sm);
+  color: var(--text-on-accent);
+  cursor: pointer;
+  transition: background var(--llm-dur) ease, transform 100ms ease;
+}
+
+.llm-unified-send-button:hover {
+  background: var(--interactive-accent-hover);
+}
+
+.llm-unified-send-button:active {
+  transform: scale(0.94);
+}
+
+.llm-unified-send-button:disabled {
+  background: var(--background-modifier-border);
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
+
+.llm-unified-send-button svg {
+  width: 16px;
+  height: 16px;
+}
+
+.llm-unified-send-button.llm-button-processing {
+  background: var(--background-modifier-error);
+  color: var(--text-on-accent);
+}
+
+.llm-unified-send-button.llm-button-processing:hover {
+  filter: brightness(1.08);
+}
+
+/* --- Status line ("Thinking...") --- */
+.llm-status-text {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 2px 2px 0;
+  animation: llm-fade-in 200ms ease;
+}
+
+/* ==========================================================================
+   Command dropdown (/ and @ autocomplete)
+   ========================================================================== */
+
+.llm-command-dropdown {
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-md);
+  box-shadow: var(--llm-shadow-menu);
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 4px;
+  min-width: 280px;
+  animation: llm-menu-in 140ms var(--llm-ease);
+}
+
+.llm-command-option {
+  padding: 7px 10px;
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  border-radius: var(--llm-radius-sm);
+  line-height: 1.4;
+}
+
+.llm-command-option strong {
+  color: var(--text-normal);
+  font-weight: 600;
+}
+
+.llm-command-option:hover,
+.llm-command-option.selected {
+  background: var(--background-modifier-hover);
+}
+
+.llm-command-option-header {
+  padding: 8px 10px 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  cursor: default;
+}
+
+.llm-command-option-header:first-child {
+  padding-top: 4px;
+}
+
+/* ==========================================================================
+   Popups (attachments / conversation / template / MCP)
+   ========================================================================== */
+
+.llm-attachments-popup,
+.llm-cid-popup,
+.llm-template-popup {
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-md);
+  box-shadow: var(--llm-shadow-menu);
+  padding: 6px;
+  min-width: 220px;
+  z-index: 1000;
+  animation: llm-menu-in 140ms var(--llm-ease);
+}
+
+.llm-template-popup {
+  max-height: 320px;
+  overflow-y: auto;
+}
+
+.llm-template-popup::-webkit-scrollbar {
+  width: 6px;
+}
+
+.llm-template-popup::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.llm-template-popup::-webkit-scrollbar-thumb {
+  background: var(--background-modifier-border);
+  border-radius: 3px;
+}
+
+.llm-popup-option {
+  display: block;
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-radius: var(--llm-radius-sm);
+  padding: 7px 10px;
+  text-align: left;
+  font-size: 13px;
+  color: var(--text-normal);
+  cursor: pointer;
+  box-shadow: none;
+  transition: background var(--llm-dur) ease;
+}
+
+.llm-popup-option:hover {
+  background: var(--background-modifier-hover);
+}
+
+.llm-popup-header {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  padding: 6px 10px 8px;
+  text-align: left;
+}
+
+/* Attachment popup helper text */
+.llm-attachment-instruction {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 6px 10px 2px;
+}
+
+.llm-attachment-examples {
+  font-size: 11px;
+  color: var(--text-faint);
+  padding: 2px 10px 6px;
+  word-break: break-all;
+}
+
+/* Conversation (CID) popup */
+.llm-cid-options {
+  padding: 2px;
+}
+
+.llm-cid-option {
+  display: flex;
+  align-items: center;
+  padding: 7px 9px;
+  border-radius: var(--llm-radius-sm);
+  transition: background var(--llm-dur) ease;
+}
+
+.llm-cid-option:hover {
+  background: var(--background-modifier-hover);
+}
+
+.llm-cid-radio {
+  margin: 0 10px 0 0;
+  accent-color: var(--interactive-accent);
+}
+
+.llm-cid-label {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+  flex: 1;
+  user-select: none;
+}
+
+.llm-cid-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  color: var(--text-muted);
+}
+
+.llm-cid-icon svg {
+  width: 15px;
+  height: 15px;
+}
+
+.llm-cid-text {
+  font-size: 13px;
+  color: var(--text-normal);
+}
+
+.llm-popup-buttons {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  padding: 8px 4px 2px;
+  margin-top: 4px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.llm-popup-button {
+  padding: 5px 14px;
+  border: 1px solid var(--background-modifier-border);
+  background: transparent;
+  color: var(--text-normal);
+  border-radius: var(--llm-radius-sm);
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 550;
+  box-shadow: none;
+  transition: background var(--llm-dur) ease,
+              border-color var(--llm-dur) ease;
+}
+
+.llm-popup-button:hover {
+  background: var(--background-modifier-hover);
+}
+
+.llm-popup-button.primary {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
+.llm-popup-button.primary:hover {
+  background: var(--interactive-accent-hover);
+  border-color: var(--interactive-accent-hover);
+}
+
+.llm-popup-button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  pointer-events: none;
+}
+
+.llm-popup-label {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin: 6px 10px 4px;
+  font-weight: 550;
+}
+
+.llm-popup-input {
+  width: 100%;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-sm);
+  padding: 6px 9px;
+  font-size: 12.5px;
+  color: var(--text-normal);
+  margin-bottom: 8px;
+}
+
+.llm-popup-input:focus {
+  outline: none;
+  border-color: var(--interactive-accent);
+}
+
+/* ==========================================================================
+   Attachment previews (above input)
+   ========================================================================== */
+
+.llm-image-previews {
+  display: none;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 2px 2px;
+  animation: llm-fade-in 200ms ease;
+}
+
+.llm-image-preview-wrapper {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-md);
+  padding: 8px;
+  transition: border-color var(--llm-dur) ease;
+}
+
+.llm-image-preview-wrapper:hover {
+  border-color: var(--text-faint);
+}
+
+.llm-image-thumbnail {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  border-radius: var(--llm-radius-sm);
+}
+
+.llm-image-label {
+  font-size: 10px;
+  color: var(--text-muted);
+  text-align: center;
+  max-width: 56px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.llm-image-delete-btn {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
+  transition: color var(--llm-dur) ease,
+              border-color var(--llm-dur) ease,
+              transform var(--llm-dur) var(--llm-ease);
+}
+
+.llm-image-delete-btn:hover {
+  color: var(--text-error);
+  border-color: var(--text-error);
+  transform: scale(1.08);
+}
+
+.llm-manual-path-icon,
+.llm-file-type-icon {
+  width: 44px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  background: var(--background-primary);
+  border-radius: var(--llm-radius-sm);
+  border: 1px solid var(--background-modifier-border);
+}
+
+.llm-file-label-container {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.llm-file-name {
+  font-size: 10.5px;
+  font-weight: 550;
+  color: var(--text-normal);
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.llm-file-type-badge {
+  font-size: 9.5px;
+  font-weight: 550;
+  padding: 1px 7px;
+  border-radius: 99px;
+}
+
+.llm-file-type-badge.embedded {
+  color: var(--text-success);
+  background: rgba(var(--color-green-rgb, var(--interactive-accent-rgb)), 0.1);
+}
+
+.llm-file-type-badge.attached {
+  color: var(--interactive-accent);
+  background: var(--llm-accent-soft);
+}
+
+/* ==========================================================================
+   Copyable blocks (markdown code fences & tables with action toolbar)
+   ========================================================================== */
+
+.llm-copyable-block {
+  position: relative;
+  margin: 0.75em 0;
+}
+
+.llm-copyable-block pre {
+  margin: 0;
+}
+
+.llm-block-toolbar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 2px;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-sm);
+  padding: 2px;
+  opacity: 0;
+  transform: translateY(-2px);
+  transition: opacity var(--llm-dur) ease, transform var(--llm-dur) var(--llm-ease);
+  z-index: 10;
+}
+
+.llm-copyable-block:hover .llm-block-toolbar {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.llm-block-toolbar .llm-block-action {
+  width: 24px;
+  height: 24px;
+}
+
+/* Table blocks carry their own border via the table itself */
+.llm-table-block {
+  overflow-x: auto;
+}
+
+.llm-table-block .llm-block-toolbar {
+  top: 0;
+  right: 0;
+}
+
+/* ==========================================================================
+   Tooltip (data-tooltip attribute)
+   ========================================================================== */
+
+[data-tooltip] {
+  position: relative;
+}
+
+[data-tooltip]:hover::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: var(--llm-shadow-menu);
+  white-space: nowrap;
+  z-index: 1000;
+  pointer-events: none;
+}
+
+/* ==========================================================================
+   Legacy hidden elements
+   ========================================================================== */
+
+.llm-legacy-hidden {
+  display: none !important;
+}
+
+/* ==========================================================================
+   Accessibility — honor reduced motion
+   ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  .llm-chat-message,
+  .llm-mode-dropdown,
+  .llm-command-dropdown,
+  .llm-attachments-popup,
+  .llm-cid-popup,
+  .llm-template-popup,
+  .llm-image-modal,
+  .llm-image-modal-content,
+  .llm-image-previews,
+  .llm-status-text {
+    animation: none !important;
+  }
+
+  .llm-progress-message::before,
+  .llm-progress-badge::before,
+  .llm-progress-text::after {
+    animation: none !important;
+  }
+
+  .llm-chat-history {
+    scroll-behavior: auto;
+  }
+}

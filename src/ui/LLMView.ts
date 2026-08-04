@@ -1,0 +1,260 @@
+import { ItemView, WorkspaceLeaf, Notice, MarkdownView } from 'obsidian';
+import { LLMPlugin } from '../core/LLMPlugin';
+import { ChatMessage, LLMRequest, RequestState } from '../core/types';
+import { LLMService } from '../services/LLMService';
+import { ChatHistory } from './components/ChatHistory';
+import { InputArea } from './components/InputArea';
+
+/**
+ * SmartPi chat surface — Pi-only.
+ * Streams the Pi agent's reply into a message card and offers copy/insert/append.
+ */
+export class LLMView extends ItemView {
+    private plugin: LLMPlugin;
+    private llmService: LLMService;
+    private chatHistory: ChatHistory;
+    private inputArea: InputArea;
+    private requestState: RequestState = {
+        isLoading: false,
+        error: null,
+        lastRequest: null
+    };
+    private currentAbortController?: AbortController;
+
+    constructor(leaf: WorkspaceLeaf, plugin: LLMPlugin) {
+        super(leaf);
+        this.plugin = plugin;
+        this.llmService = plugin.getLLMService();
+    }
+
+    getViewType(): string {
+        return 'llm-view';
+    }
+
+    getDisplayText(): string {
+        return 'SmartPi';
+    }
+
+    getIcon(): string {
+        return 'bot';
+    }
+
+    async onOpen() {
+        const { containerEl } = this;
+        containerEl.empty();
+        containerEl.addClass('llm-chat-view');
+        this.createChatInterface(containerEl);
+    }
+
+    private createChatInterface(container: HTMLElement) {
+        const chatContainer = container.createDiv({ cls: 'llm-chat-container' });
+
+        const historyContainer = chatContainer.createDiv();
+        this.chatHistory = new ChatHistory(historyContainer);
+
+        const inputContainer = chatContainer.createDiv();
+        this.inputArea = new InputArea(inputContainer, this.app);
+
+        this.setupEventHandlers();
+    }
+
+    private setupEventHandlers() {
+        this.inputArea.onSendMessage = async () => {
+            await this.sendMessage();
+        };
+
+        this.inputArea.onCancelRequest = () => {
+            this.cancelCurrentRequest();
+        };
+
+        // Copy / insert / prepend / append action buttons dispatched by ChatHistory
+        this.chatHistory.container.addEventListener('llm-action', (event: CustomEvent) => {
+            const { action, content } = event.detail;
+            this.handleChatAction(action, content);
+        });
+    }
+
+    private async sendMessage() {
+        let prompt = this.inputArea.getPromptValue().trim();
+        if (!prompt) return;
+
+        // Inline @note / @clipboard replacement (self-contained, no external service)
+        if (/@note\b/i.test(prompt)) {
+            const noteContent = await this.readCurrentNote();
+            if (noteContent === null) {
+                new Notice('No active note found for @note');
+                return;
+            }
+            prompt = prompt.replace(/@note\b/gi, noteContent);
+        }
+        if (/@clipboard\b/i.test(prompt)) {
+            const clipboardContent = await this.readClipboard();
+            if (clipboardContent === null) {
+                new Notice('No text found in clipboard for @clipboard');
+                return;
+            }
+            prompt = prompt.replace(/@clipboard\b/gi, clipboardContent);
+        }
+
+        await this.processPiRequest(prompt);
+    }
+
+    private async processPiRequest(prompt: string) {
+        try {
+            this.currentAbortController = new AbortController();
+            this.setLoading(true);
+
+            // User message
+            this.chatHistory.addMessage({
+                id: `user-${Date.now()}`,
+                type: 'user',
+                content: prompt,
+                timestamp: new Date()
+            });
+
+            // Streaming assistant card (chat style: no mode badge)
+            const streamingEl = this.chatHistory.addProgressMessage('', 'chat');
+            let accumulated = '';
+
+            const request: LLMRequest = {
+                prompt,
+                signal: this.currentAbortController.signal,
+                onStreamChunk: (chunk: string) => {
+                    accumulated += chunk;
+                    this.chatHistory.appendToProgressMessage(streamingEl, chunk);
+                }
+            };
+
+            const response = await this.llmService.sendRequest(request);
+            if (response.error) {
+                throw new Error(response.error);
+            }
+
+            const finalText = response.result || accumulated || '_(no response)_';
+
+            // Finalize the streaming card: render markdown + add action buttons
+            streamingEl.removeClass('llm-progress-message');
+            const textEl = streamingEl.querySelector('.llm-progress-text');
+            if (textEl) {
+                textEl.innerHTML = this.chatHistory.renderMarkdown(finalText);
+            }
+            this.chatHistory.addActionButtonsToMessage(streamingEl, finalText);
+
+            this.inputArea.setPromptValue('');
+        } catch (error) {
+            if (error.name === 'AbortError') {
+                this.inputArea.showCancelled();
+                new Notice('Request cancelled');
+            } else {
+                console.error('SmartPi request failed:', error);
+                new Notice('SmartPi request failed: ' + (error instanceof Error ? error.message : String(error)));
+            }
+        } finally {
+            this.currentAbortController = undefined;
+            this.setLoading(false);
+        }
+    }
+
+    private handleChatAction(action: string, content: string) {
+        switch (action) {
+            case 'insert':
+                this.insertAtCursor(content);
+                break;
+            case 'prepend':
+                this.prependToCurrentNote(content);
+                break;
+            case 'append':
+                this.appendToCurrentNote(content);
+                break;
+        }
+    }
+
+    public async insertAtCursor(text: string): Promise<boolean> {
+        let leaf = this.app.workspace.getMostRecentLeaf();
+        if (!leaf) {
+            new Notice('No active note found.');
+            return false;
+        }
+
+        if (!(leaf.view instanceof MarkdownView)) {
+            leaf = this.app.workspace.getLeaf(false);
+            await leaf.setViewState({
+                type: 'markdown',
+                state: leaf.view.getState()
+            });
+        }
+
+        if (!(leaf.view instanceof MarkdownView)) {
+            new Notice('Failed to open a markdown view.');
+            return false;
+        }
+
+        const editor = leaf.view.editor;
+        const cursor = editor.getCursor();
+        editor.replaceRange(text, cursor);
+        new Notice('Inserted at cursor position');
+        return true;
+    }
+
+    public async prependToCurrentNote(text: string): Promise<boolean> {
+        const activeFile = this.app.workspace.getActiveFile();
+        if (activeFile) {
+            const currentContent = await this.app.vault.read(activeFile);
+            await this.app.vault.modify(activeFile, text + '\n\n' + currentContent);
+            new Notice('Prepended to current note');
+            return true;
+        }
+        new Notice('No active note to prepend to');
+        return false;
+    }
+
+    public async appendToCurrentNote(text: string): Promise<boolean> {
+        const activeFile = this.app.workspace.getActiveFile();
+        if (activeFile) {
+            await this.app.vault.append(activeFile, '\n\n' + text);
+            new Notice('Appended to current note');
+            return true;
+        }
+        new Notice('No active note to append to');
+        return false;
+    }
+
+    private setLoading(loading: boolean) {
+        this.requestState.isLoading = loading;
+        this.inputArea.setLoading(loading);
+    }
+
+    private cancelCurrentRequest() {
+        if (this.currentAbortController) {
+            this.currentAbortController.abort();
+        }
+    }
+
+    private async readCurrentNote(): Promise<string | null> {
+        try {
+            const activeFile = this.app.workspace.getActiveFile();
+            if (!activeFile) {
+                throw new Error('No active note found');
+            }
+            return await this.app.vault.read(activeFile);
+        } catch (error) {
+            console.error('Failed to read current note:', error);
+            new Notice('Failed to read current note. Please make sure a note is open.');
+            return null;
+        }
+    }
+
+    private async readClipboard(): Promise<string | null> {
+        try {
+            const text = await navigator.clipboard.readText();
+            if (!text) {
+                throw new Error('Clipboard is empty');
+            }
+            return text;
+        } catch (error) {
+            console.error('Failed to read clipboard:', error);
+            new Notice('Failed to read clipboard. Please check clipboard permissions.');
+            return null;
+        }
+    }
+}

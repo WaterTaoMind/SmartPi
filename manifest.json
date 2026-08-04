@@ -1,0 +1,10 @@
+{
+  "id": "smartpi",
+  "name": "SmartPi",
+  "version": "0.1.0",
+  "minAppVersion": "1.6.5",
+  "description": "SmartPi — the Pi coding agent as an Obsidian plugin (Pi-only fork of the LLM integration plugin).",
+  "author": "hui zhong",
+  "authorUrl": "https://github.com/WaterTaoMind",
+  "isDesktopOnly": true
+}
