@@ -47,6 +47,7 @@ export class PiAgentService {
     private currentToolStartCallback?: (toolName: string) => void;
     private currentToolEndCallback?: (toolName: string, isError: boolean, result?: string) => void;
     private currentDialogCallback?: (request: ExtensionUIDialogRequest) => Promise<ExtensionUIDialogResponse>;
+    private currentNotifyCallback?: (request: ExtensionUIDialogRequest) => void;
     private currentSettledCallback?: () => void;
     private accumulatedText: string = '';
     private sessionStartTime: number = 0;
@@ -611,7 +612,11 @@ export class PiAgentService {
                         logger.error('❌', `Dialog handler failed for ${method}: ${e}`);
                     });
                 } else if (method === 'notify') {
-                    logger.info('📣', `Pi ext: ${event.message}`);
+                    if (this.currentNotifyCallback) {
+                        this.currentNotifyCallback(event as unknown as ExtensionUIDialogRequest);
+                    } else {
+                        logger.info('📣', `Pi ext: ${event.message}`);
+                    }
                 } else {
                     logger.debug('ℹ️', `Pi ext UI fire-and-forget: method=${method}`);
                 }
@@ -732,6 +737,7 @@ export class PiAgentService {
             this.currentToolStartCallback = undefined;
             this.currentToolEndCallback = undefined;
             this.currentDialogCallback = undefined;
+            this.currentNotifyCallback = undefined;
             this.accumulatedText = '';
         }
     }
@@ -758,6 +764,7 @@ export class PiAgentService {
         this.currentToolStartCallback = request.onToolStart;
         this.currentToolEndCallback = request.onToolEnd;
         this.currentDialogCallback = request.onDialogRequest;
+        this.currentNotifyCallback = request.onNotify;
         this.currentSettledCallback = request.onSettled;
 
         return new Promise<LLMResponse>(async (resolve, reject) => {

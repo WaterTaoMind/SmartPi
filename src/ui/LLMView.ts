@@ -136,6 +136,10 @@ export class LLMView extends ItemView {
                     this.showOsNotification('SmartPi needs you', `${req.method}: ${req.title || 'decision required'}`);
                     return this.dialogBridge.handle(req);
                 },
+                onNotify: (req) => {
+                    // Pi extension fire-and-forget notify (ctx.ui.notify) → OS notification / Notice.
+                    this.showOsNotification(req.title || 'SmartPi', req.message || '');
+                },
                 onSettled: () => {
                     this.showOsNotification('SmartPi', 'Agent finished - ready for review');
                 }

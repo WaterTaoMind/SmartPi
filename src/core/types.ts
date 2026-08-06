@@ -56,6 +56,8 @@ export interface LLMRequest {
     onToolStart?: (toolName: string) => void;
     onToolEnd?: (toolName: string, isError: boolean, result?: string) => void;
     onDialogRequest?: (request: ExtensionUIDialogRequest) => Promise<ExtensionUIDialogResponse>;
+    /** Pi extension fire-and-forget notify (ctx.ui.notify) → surface as OS notification / Notice. */
+    onNotify?: (request: ExtensionUIDialogRequest) => void;
     onSettled?: () => void;
 }
 
