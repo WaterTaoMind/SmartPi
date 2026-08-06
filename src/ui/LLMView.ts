@@ -140,9 +140,8 @@ export class LLMView extends ItemView {
                     // Pi extension fire-and-forget notify (ctx.ui.notify) → OS notification / Notice.
                     this.showOsNotification(req.title || 'SmartPi', req.message || '');
                 },
-                onSettled: () => {
-                    this.showOsNotification('SmartPi', 'Agent finished - ready for review');
-                }
+                // V3: settled completion notification is driven by the obsidian-vault
+                // extension (agent_settled -> ctx.ui.notify), not hardcoded here.
             };
 
             const response = await this.llmService.sendRequest(request);

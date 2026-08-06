@@ -737,7 +737,9 @@ export class PiAgentService {
             this.currentToolStartCallback = undefined;
             this.currentToolEndCallback = undefined;
             this.currentDialogCallback = undefined;
-            this.currentNotifyCallback = undefined;
+            // currentNotifyCallback intentionally NOT cleared: agent_settled fires after
+            // agent_end, and the extension emits its completion notify during settled.
+            // notify is a fire-and-forget render channel; sendRequest rebinds it anyway.
             this.accumulatedText = '';
         }
     }
