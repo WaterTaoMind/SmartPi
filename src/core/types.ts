@@ -53,6 +53,32 @@ export interface LLMRequest {
     prompt: string;
     signal?: AbortSignal;
     onStreamChunk?: (chunk: string) => void;
+    onToolStart?: (toolName: string) => void;
+    onToolEnd?: (toolName: string, isError: boolean, result?: string) => void;
+    onDialogRequest?: (request: ExtensionUIDialogRequest) => Promise<ExtensionUIDialogResponse>;
+    onSettled?: () => void;
+}
+
+export interface ExtensionUIDialogRequest {
+    id: string;
+    method: 'select' | 'confirm' | 'input' | 'editor' | 'notify' | 'setStatus' | 'setWidget' | 'setTitle' | 'set_editor_text';
+    title?: string;
+    message?: string;
+    options?: string[];
+    placeholder?: string;
+    prefill?: string;
+    text?: string;
+    notifyType?: 'info' | 'warning' | 'error';
+    statusKey?: string;
+    statusText?: string;
+    widgetKey?: string;
+    widgetLines?: string[];
+}
+
+export interface ExtensionUIDialogResponse {
+    value?: string;
+    confirmed?: boolean;
+    cancelled?: boolean;
 }
 
 export interface LLMResponse {

@@ -4,6 +4,7 @@ import { ChatMessage, LLMRequest, RequestState } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
 import { InputArea } from './components/InputArea';
+import { DialogBridge } from './DialogBridge';
 
 /**
  * SmartPi chat surface — Pi-only.
@@ -14,6 +15,7 @@ export class LLMView extends ItemView {
     private llmService: LLMService;
     private chatHistory: ChatHistory;
     private inputArea: InputArea;
+    private dialogBridge: DialogBridge;
     private requestState: RequestState = {
         isLoading: false,
         error: null,
@@ -25,6 +27,7 @@ export class LLMView extends ItemView {
         super(leaf);
         this.plugin = plugin;
         this.llmService = plugin.getLLMService();
+        this.dialogBridge = new DialogBridge(this.app);
     }
 
     getViewType(): string {
@@ -122,6 +125,19 @@ export class LLMView extends ItemView {
                 onStreamChunk: (chunk: string) => {
                     accumulated += chunk;
                     this.chatHistory.appendToProgressMessage(streamingEl, chunk);
+                },
+                onToolStart: (toolName: string) => {
+                    this.chatHistory.appendToolCall(streamingEl, toolName, false);
+                },
+                onToolEnd: (toolName: string, isError: boolean, result?: string) => {
+                    this.chatHistory.appendToolCall(streamingEl, toolName, isError, result);
+                },
+                onDialogRequest: async (req) => {
+                    this.showOsNotification('SmartPi needs you', `${req.method}: ${req.title || 'decision required'}`);
+                    return this.dialogBridge.handle(req);
+                },
+                onSettled: () => {
+                    this.showOsNotification('SmartPi', 'Agent finished - ready for review');
                 }
             };
 
@@ -222,6 +238,35 @@ export class LLMView extends ItemView {
     private setLoading(loading: boolean) {
         this.requestState.isLoading = loading;
         this.inputArea.setLoading(loading);
+    }
+
+    /**
+     * Show an OS-level notification when the user is not focused on Obsidian,
+     * so they can look away during long agent runs and be summoned back.
+     * Falls back to an in-app Notice when Obsidian is focused (avoids noise).
+     *
+     * Uses window.require("electron").remote.Notification — Obsidian runs
+     * nodeIntegration:true + contextIsolation:false for plugins and polyfills
+     * `electron.remote` itself (verified working on 1.12/1.13).
+     */
+    private showOsNotification(title: string, body: string): void {
+        if (document.hasFocus()) {
+            new Notice(`${title}: ${body}`);
+            return;
+        }
+        try {
+            const w: any = window;
+            const Notification = w.require?.('electron')?.remote?.Notification;
+            if (Notification) {
+                const n = new Notification({ title, body, timeoutType: 'default' });
+                n.on('click', () => { this.app.workspace.getLeaf().setViewState({ type: 'llm-view' }); });
+                n.show();
+                return;
+            }
+        } catch {
+            // fall through to Notice
+        }
+        new Notice(`${title}: ${body}`);
     }
 
     private cancelCurrentRequest() {

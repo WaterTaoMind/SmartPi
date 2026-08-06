@@ -1,7 +1,7 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as readline from 'readline';
 import { App, MarkdownView } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, ExtensionUIDialogRequest, ExtensionUIDialogResponse } from '../core/types';
 import { logger } from '../utils/smartLogger';
 import { PathResolver } from '../utils/pathUtils';
 import * as path from 'path';
@@ -44,6 +44,10 @@ export class PiAgentService {
     private currentStreamCallback?: (chunk: string) => void;
     private currentResolve?: (value: LLMResponse) => void;
     private currentReject?: (reason?: any) => void;
+    private currentToolStartCallback?: (toolName: string) => void;
+    private currentToolEndCallback?: (toolName: string, isError: boolean, result?: string) => void;
+    private currentDialogCallback?: (request: ExtensionUIDialogRequest) => Promise<ExtensionUIDialogResponse>;
+    private currentSettledCallback?: () => void;
     private accumulatedText: string = '';
     private sessionStartTime: number = 0;
     private abortController?: AbortController;
@@ -562,10 +566,17 @@ export class PiAgentService {
 
             case 'tool_execution_start':
                 logger.debug('🔧', `Pi tool start: ${event.toolName}`);
+                if (this.currentToolStartCallback) {
+                    this.currentToolStartCallback(event.toolName);
+                }
                 break;
 
             case 'tool_execution_end':
                 logger.debug('✅', `Pi tool end: ${event.toolName} isError=${event.isError}`);
+                if (this.currentToolEndCallback) {
+                    const resultStr = event.result ? (typeof event.result === 'string' ? event.result : JSON.stringify(event.result)) : undefined;
+                    this.currentToolEndCallback(event.toolName, event.isError, resultStr);
+                }
                 break;
 
             case 'agent_end':
@@ -574,6 +585,10 @@ export class PiAgentService {
 
             case 'agent_settled':
                 // Agent fully done, no more retries
+                if (this.currentSettledCallback) {
+                    this.currentSettledCallback();
+                    this.currentSettledCallback = undefined;
+                }
                 break;
 
             case 'error':
@@ -585,16 +600,23 @@ export class PiAgentService {
                 }
                 break;
 
-            case 'extension_ui_request':
-                // Fire-and-forget notifications from the extension: log them.
-                // Dialog methods (select/confirm/input/editor) need a response;
-                // our extension doesn't use them — warn loudly if that changes.
-                if (event.method === 'notify') {
+            case 'extension_ui_request': {
+                // Dialog methods (select/confirm/input/editor) block the agent
+                // until the client sends extension_ui_response with matching id.
+                // Fire-and-forget methods (notify/setStatus/setWidget) don't need a response.
+                const method = event.method;
+                const dialogMethods = ['select', 'confirm', 'input', 'editor'];
+                if (dialogMethods.includes(method)) {
+                    this.handleDialogRequest(event as any).catch((e) => {
+                        logger.error('❌', `Dialog handler failed for ${method}: ${e}`);
+                    });
+                } else if (method === 'notify') {
                     logger.info('📣', `Pi ext: ${event.message}`);
                 } else {
-                    logger.warn('⚠️', `Pi ext UI request unhandled: method=${event.method} id=${event.id}`);
+                    logger.debug('ℹ️', `Pi ext UI fire-and-forget: method=${method}`);
                 }
                 break;
+            }
 
             case 'extension_error':
                 logger.error('❌', `Pi extension error in ${event.event}: ${event.error} (${event.extensionPath})`);
@@ -615,6 +637,53 @@ export class PiAgentService {
                 this.currentStreamCallback(msgEvent.delta);
             }
         }
+    }
+
+    /**
+     * Handle a dialog-type extension_ui_request by delegating to the UI layer
+     * and sending the user's response back as extension_ui_response.
+     * RPC protocol: agent blocks until we respond with matching id.
+     */
+    private async handleDialogRequest(event: PiRPCEvent): Promise<void> {
+        const id = event.id as string;
+        const method = event.method as string;
+
+        if (!this.currentDialogCallback) {
+            logger.warn('⚠️', `Dialog request ${method} but no handler registered; cancelling`);
+            this.sendUIResponse(id, { cancelled: true });
+            return;
+        }
+
+        const request: ExtensionUIDialogRequest = {
+            id,
+            method: method as ExtensionUIDialogRequest['method'],
+            title: event.title,
+            message: event.message,
+            options: event.options,
+            placeholder: event.placeholder,
+            prefill: event.prefill,
+        };
+
+        try {
+            const response = await this.currentDialogCallback(request);
+            this.sendUIResponse(id, response);
+        } catch (e) {
+            logger.error('❌', `Dialog ${method} threw: ${e}`);
+            this.sendUIResponse(id, { cancelled: true });
+        }
+    }
+
+    /**
+     * Send an extension_ui_response back to Pi (unblocks the agent).
+     */
+    private sendUIResponse(id: string, response: ExtensionUIDialogResponse): void {
+        if (!this.process?.stdin?.writable) {
+            logger.warn('⚠️', `Cannot send UI response: Pi stdin closed (id=${id})`);
+            return;
+        }
+        const line = JSON.stringify({ type: 'extension_ui_response', id, ...response });
+        this.process.stdin.write(line + '\n');
+        logger.debug('↩️', `UI response sent: id=${id} method=${response.value !== undefined ? 'value' : response.confirmed !== undefined ? 'confirmed' : 'cancelled'}`);
     }
 
     /**
@@ -660,6 +729,9 @@ export class PiAgentService {
             this.currentResolve = undefined;
             this.currentReject = undefined;
             this.currentStreamCallback = undefined;
+            this.currentToolStartCallback = undefined;
+            this.currentToolEndCallback = undefined;
+            this.currentDialogCallback = undefined;
             this.accumulatedText = '';
         }
     }
@@ -683,6 +755,10 @@ export class PiAgentService {
 
         this.accumulatedText = '';
         this.currentStreamCallback = request.onStreamChunk;
+        this.currentToolStartCallback = request.onToolStart;
+        this.currentToolEndCallback = request.onToolEnd;
+        this.currentDialogCallback = request.onDialogRequest;
+        this.currentSettledCallback = request.onSettled;
 
         return new Promise<LLMResponse>(async (resolve, reject) => {
             this.currentResolve = resolve;

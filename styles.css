@@ -1636,3 +1636,67 @@ body {
     scroll-behavior: auto;
   }
 }
+
+/* ==========================================================================
+   Dialog Bridge (extension_ui_request) + Tool activity rendering
+   ========================================================================== */
+
+.llm-dialog-buttons {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 16px;
+}
+
+.llm-dialog-input,
+.llm-dialog-editor {
+  width: 100%;
+  margin: 8px 0;
+}
+
+.llm-dialog-editor {
+  min-height: 180px;
+  font-family: var(--font-monospace);
+}
+
+.llm-confirm-message {
+  margin: 8px 0 0;
+  color: var(--text-normal);
+  line-height: 1.5;
+}
+
+/* Tool execution entries inside a streaming agent message */
+.llm-tool-entry {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 2px 0;
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  border-left: 2px solid var(--background-modifier-border);
+  padding-left: 8px;
+  margin: 2px 0;
+}
+
+.llm-tool-entry.llm-tool-error {
+  color: var(--text-error);
+  border-left-color: var(--text-error);
+}
+
+.llm-tool-icon {
+  font-weight: 600;
+  opacity: 0.8;
+}
+
+.llm-tool-name {
+  font-family: var(--font-monospace);
+  font-size: var(--font-ui-smaller);
+}
+
+.llm-tool-result {
+  opacity: 0.7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 50%;
+}

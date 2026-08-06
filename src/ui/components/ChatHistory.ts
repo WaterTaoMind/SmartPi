@@ -423,6 +423,29 @@ export class ChatHistory {
     }
 
     /**
+     * Append a tool-execution entry to an in-progress streaming message.
+     * Renders as a collapsible line showing tool name + result, so the user
+     * sees what the agent is doing while it works.
+     */
+    appendToolCall(messageEl: HTMLElement, toolName: string, isError: boolean, result?: string): void {
+        const textEl = messageEl.querySelector('.llm-progress-text');
+        if (!textEl) return;
+
+        const entry = textEl.createDiv({ cls: 'llm-tool-entry' + (isError ? ' llm-tool-error' : '') });
+
+        const icon = isError ? '✗' : '✓';
+        const summary = result ? result.substring(0, 120) + (result.length > 120 ? '...' : '') : '';
+        entry.innerHTML = `<span class="llm-tool-icon">${icon}</span><span class="llm-tool-name">${toolName}</span>` +
+            (summary ? `<span class="llm-tool-result">${this.escapeHtml(summary)}</span>` : '');
+
+        this.throttledScrollToBottom();
+    }
+
+    private escapeHtml(s: string): string {
+        return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    }
+
+    /**
      * Add hierarchical action buttons with embedded final result section
      */
     addProgressMessageActions(messageEl: HTMLElement, finalResult: string, images?: string[], onWorkflowSave?: (completeResponse: string) => Promise<void>): void {
