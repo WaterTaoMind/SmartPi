@@ -341,6 +341,174 @@ body {
 }
 
 /* ==========================================================================
+   Interaction cards — inline question/confirm/input rendered in chat flow
+   (Claude Code style: answer where the context lives, no modal popup)
+   ========================================================================== */
+
+.llm-interaction-card {
+  border: 1px solid var(--interactive-accent);
+  border-radius: var(--llm-radius-lg);
+  background: var(--background-secondary);
+  padding: 12px 14px;
+  margin-bottom: 20px;
+}
+
+.llm-interaction-card.llm-interaction-done {
+  border-color: var(--background-modifier-border);
+}
+
+.llm-interaction-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.llm-interaction-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--interactive-accent);
+}
+
+.llm-interaction-card.llm-interaction-pending .llm-interaction-label::before {
+  content: '';
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  border-radius: 50%;
+  background: var(--interactive-accent);
+  animation: llm-dot-pulse 1.4s ease-in-out infinite;
+  vertical-align: middle;
+}
+
+.llm-interaction-card.llm-interaction-done .llm-interaction-label {
+  color: var(--text-success);
+}
+
+.llm-interaction-title {
+  font-size: 14px;
+  font-weight: 550;
+  color: var(--text-normal);
+  margin-bottom: 8px;
+  line-height: 1.5;
+}
+
+.llm-interaction-message {
+  font-size: 13px;
+  color: var(--text-muted);
+  margin-bottom: 8px;
+  line-height: 1.5;
+}
+
+.llm-interaction-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: flex-start;
+}
+
+.llm-interaction-option,
+.llm-interaction-btn,
+.llm-interaction-dismiss {
+  padding: 6px 12px;
+  border-radius: var(--llm-radius-sm);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background var(--llm-dur) ease, border-color var(--llm-dur) ease;
+}
+
+.llm-interaction-option:hover,
+.llm-interaction-btn:hover {
+  background: var(--background-modifier-hover);
+  border-color: var(--interactive-accent);
+}
+
+.llm-interaction-option.mod-cta,
+.llm-interaction-btn.mod-cta {
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+  border-color: var(--interactive-accent);
+}
+
+.llm-interaction-option.mod-cta:hover,
+.llm-interaction-btn.mod-cta:hover {
+  background: var(--interactive-accent-hover, var(--interactive-accent));
+}
+
+.llm-interaction-other {
+  border-style: dashed;
+  color: var(--text-accent);
+}
+
+.llm-interaction-input {
+  flex: 1 1 220px;
+  min-width: 180px;
+  padding: 6px 10px;
+  border-radius: var(--llm-radius-sm);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  font-size: 13px;
+  font-family: var(--font-interface);
+}
+
+.llm-interaction-input:focus {
+  border-color: var(--interactive-accent);
+  box-shadow: 0 0 0 2px rgba(var(--interactive-accent-rgb, 0, 122, 255), 0.15);
+}
+
+.llm-interaction-input textarea,
+.llm-interaction-input textarea.llm-interaction-input {
+  resize: vertical;
+}
+
+.llm-interaction-dismiss {
+  margin-left: auto;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-faint);
+}
+
+.llm-interaction-dismiss:hover {
+  color: var(--text-muted);
+  background: transparent;
+  border-color: transparent;
+}
+
+.llm-interaction-card.llm-interaction-done .llm-interaction-controls,
+.llm-interaction-card.llm-interaction-done .llm-interaction-dismiss {
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+.llm-interaction-free-text {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  width: 100%;
+}
+
+.llm-interaction-free-text .llm-interaction-title {
+  width: 100%;
+  margin-bottom: 0;
+}
+
+.llm-interaction-card.llm-interaction-done::after {
+  content: '✓ ' attr(data-answer);
+  display: block;
+  margin-top: 10px;
+  font-size: 12.5px;
+  color: var(--text-success);
+}
+
+/* ==========================================================================
    Message actions — quiet until hovered (progress cards stay visible)
    ========================================================================== */
 

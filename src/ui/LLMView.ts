@@ -4,7 +4,6 @@ import { ChatMessage, LLMRequest, RequestState } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
 import { InputArea } from './components/InputArea';
-import { DialogBridge } from './DialogBridge';
 
 /**
  * SmartPi chat surface — Pi-only.
@@ -15,7 +14,6 @@ export class LLMView extends ItemView {
     private llmService: LLMService;
     private chatHistory: ChatHistory;
     private inputArea: InputArea;
-    private dialogBridge: DialogBridge;
     private requestState: RequestState = {
         isLoading: false,
         error: null,
@@ -27,7 +25,6 @@ export class LLMView extends ItemView {
         super(leaf);
         this.plugin = plugin;
         this.llmService = plugin.getLLMService();
-        this.dialogBridge = new DialogBridge(this.app);
     }
 
     getViewType(): string {
@@ -134,7 +131,8 @@ export class LLMView extends ItemView {
                 },
                 onDialogRequest: async (req) => {
                     this.showOsNotification('SmartPi needs you', `${req.method}: ${req.title || 'decision required'}`);
-                    return this.dialogBridge.handle(req);
+                    const { promise } = this.chatHistory.addInteractionCard(req);
+                    return promise;
                 },
                 onNotify: (req) => {
                     // Pi extension fire-and-forget notify (ctx.ui.notify) → OS notification / Notice.

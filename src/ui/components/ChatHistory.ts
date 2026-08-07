@@ -1,6 +1,9 @@
-import { ChatMessage } from '../../core/types';
+import { ChatMessage, ExtensionUIDialogRequest, ExtensionUIDialogResponse } from '../../core/types';
 import { UserIcon, ChatbotIcon } from '../../constants/icons';
 import { Notice } from 'obsidian';
+
+/** Sentinel option appended to every select card: opens inline free-text input. */
+const OTHER_OPTION = '✎ Type your own answer…';
 
 export class ChatHistory {
     public container: HTMLElement;
@@ -19,6 +22,147 @@ export class ChatHistory {
         this.messages.push(message);
         this.renderMessage(message, markdownRenderer || ((content) => content));
         this.scrollToBottom();
+    }
+
+    /**
+     * Render an inline interaction card (question/confirm/input/editor) in the chat flow.
+     * Unlike a modal, the card lives inside the conversation so the user sees the
+     * surrounding context — Claude Code style. Resolves to an ExtensionUIDialogResponse
+     * when the user answers/dismisses; callback `onResolve` marks the card resolved.
+     */
+    public addInteractionCard(
+        request: ExtensionUIDialogRequest,
+        onResolve?: (response: ExtensionUIDialogResponse) => void
+    ): { element: HTMLElement; promise: Promise<ExtensionUIDialogResponse> } {
+        const methodLabel: Record<string, string> = {
+            select: 'Select',
+            confirm: 'Requesting confirmation',
+            input: 'Input needed',
+            editor: 'Editor needed',
+        };
+
+        const card = this.container.createDiv({
+            cls: 'llm-chat-message llm-chat-assistant-message llm-interaction-card',
+        });
+
+        let resolvePromise: (r: ExtensionUIDialogResponse) => void;
+        const promise = new Promise<ExtensionUIDialogResponse>((resolve) => { resolvePromise = resolve; });
+
+        let finished = false;
+        const finish = (response: ExtensionUIDialogResponse) => {
+            if (finished) return;
+            finished = true;
+            card.removeClass('llm-interaction-pending');
+            card.addClass('llm-interaction-done');
+            card.setAttribute('data-answer', this.formatAnswer(request.method, response));
+            onResolve?.(response);
+            resolvePromise(response);
+        };
+
+        const inner = card.createDiv({ cls: 'llm-interaction-header' });
+        inner.createEl('span', { text: (methodLabel[request.method] || 'Request') + ' — answering on this card', cls: 'llm-interaction-label' });
+
+        if (request.title) {
+            card.createEl('div', { text: request.title, cls: 'llm-interaction-title' });
+        }
+        if ((request.method === 'confirm' || request.method === 'notify') && request.message) {
+            card.createEl('div', { text: request.message, cls: 'llm-interaction-message' });
+        }
+
+        const controlsEl = card.createDiv({ cls: 'llm-interaction-controls' });
+
+        // --- Select: option buttons + free-text slot ---
+        if (request.method === 'select') {
+            const options = [...(request.options || []), OTHER_OPTION];
+            options.forEach((option, idx) => {
+                const btn = controlsEl.createEl('button', {
+                    text: option,
+                    cls: 'llm-interaction-option' + (idx === options.length - 1 ? ' llm-interaction-other' : ''),
+                });
+                btn.addEventListener('click', async () => {
+                    if (option === OTHER_OPTION) {
+                        const answer = await this.promptFreeText(card, request.title || 'Your answer');
+                        if (answer !== null) finish({ value: answer });
+                    } else {
+                        finish({ value: option });
+                    }
+                });
+            });
+        }
+
+        // --- Confirm method: Yes / No / Cancel ---
+        if (request.method === 'confirm') {
+            const yesBtn = controlsEl.createEl('button', { text: 'Yes', cls: 'llm-interaction-option mod-cta' });
+            yesBtn.addEventListener('click', () => finish({ confirmed: true }));
+            const noBtn = controlsEl.createEl('button', { text: 'No', cls: 'llm-interaction-option' });
+            noBtn.addEventListener('click', () => finish({ confirmed: false }));
+        }
+
+        // --- Input / Editor methods: single-line / multi-line text field ---
+        if (request.method === 'input' || request.method === 'editor') {
+            const multiline = request.method === 'editor';
+            const inputEl = controlsEl.createEl(multiline ? 'textarea' : 'input', {
+                cls: 'llm-interaction-input',
+                attr: {
+                    placeholder: request.placeholder || (multiline ? 'Enter text...' : 'Type your answer…'),
+                },
+            });
+            if (request.prefill) (inputEl as HTMLInputElement).value = request.prefill;
+            if (multiline) (inputEl as HTMLTextAreaElement).rows = 4;
+
+            const submitBtn = controlsEl.createEl('button', { text: 'Submit', cls: 'llm-interaction-btn mod-cta' });
+            const submit = () => finish({ value: (inputEl as HTMLInputElement).value || '' });
+            submitBtn.addEventListener('click', submit);
+            (inputEl as HTMLInputElement).addEventListener('keydown', (e) => {
+                if (e.key === 'Enter' && !multiline) {
+                    e.preventDefault();
+                    submit();
+                }
+            });
+        }
+
+        // --- Dismiss / cancel ---
+        const dismissBtn = controlsEl.createEl('button', { text: 'Dismiss', cls: 'llm-interaction-dismiss' });
+        dismissBtn.addEventListener('click', () => finish({ cancelled: true }));
+
+        card.addClass('llm-interaction-pending');
+        this.scrollToBottom();
+        return { element: card, promise };
+    }
+
+    /** Open an inline free-text input inside an existing select card. */
+    private promptFreeText(card: HTMLElement, title?: string, placeholder?: string): Promise<string | null> {
+        return new Promise((resolve) => {
+            const controlsEl = card.querySelector('.llm-interaction-controls') as HTMLElement;
+            if (!controlsEl) return resolve(null);
+            // Replace the option buttons with a text field + submit
+            controlsEl.empty();
+
+            const wrap = controlsEl.createDiv({ cls: 'llm-interaction-free-text' });
+            if (title) wrap.createEl('div', { text: title, cls: 'llm-interaction-title' });
+            const input = wrap.createEl('input', {
+                cls: 'llm-interaction-input',
+                attr: { placeholder: placeholder || 'Type your answer…' },
+            });
+            input.focus();
+            const submitBtn = wrap.createEl('button', { text: 'Submit', cls: 'llm-interaction-btn mod-cta' });
+            const done = (value: string) => { resolve(value); };
+            const submit = () => done((input as HTMLInputElement).value || '');
+            submitBtn.addEventListener('click', submit);
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    submit();
+                }
+            });
+            controlsEl.appendChild(wrap);
+        });
+    }
+
+    private formatAnswer(method: string, response: ExtensionUIDialogResponse): string {
+        if (response.value !== undefined) return response.value;
+        if (response.confirmed !== undefined) return response.confirmed ? 'Yes' : 'No';
+        return 'Dismissed';
     }
 
     /**
