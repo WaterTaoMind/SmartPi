@@ -136,6 +136,12 @@ export class LLMView extends ItemView {
                     return promise;
                 },
                 onNotify: (req) => {
+                    // open_note: mobile payload → open the note in the workspace instead of notifying.
+                    const openPayload = this.parseOpenNotePayload(req.message);
+                    if (openPayload) {
+                        this.openNoteInWorkspace(openPayload.path);
+                        return;
+                    }
                     // Pi extension fire-and-forget notify (ctx.ui.notify) → OS notification / Notice.
                     this.showOsNotification(req.title || 'SmartPi', req.message || '');
                 },
@@ -286,6 +292,32 @@ export class LLMView extends ItemView {
         if (this.currentAbortController) {
             this.currentAbortController.abort();
         }
+    }
+
+    /**
+     * Parse an open_note notification payload sent by the Pi extension
+     * (format: "open_note:" + JSON.stringify({ path })).
+     */
+    private parseOpenNotePayload(message?: string): { path: string } | null {
+        if (!message || !message.startsWith('open_note:')) return null;
+        try {
+            return JSON.parse(message.slice('open_note:'.length));
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Open a vault-relative note path in the workspace. Falls back to a
+     * Notice when the note doesn't exist.
+     */
+    private openNoteInWorkspace(notePath: string): void {
+        const file = this.app.vault.getAbstractFileByPath(notePath);
+        if (!file) {
+            new Notice(`Note not found: ${notePath}`);
+            return;
+        }
+        this.app.workspace.openLinkText(notePath, '');
     }
 
     private async readCurrentNote(): Promise<string | null> {
