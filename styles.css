@@ -104,7 +104,12 @@ body {
 }
 
 ::selection {
-  background: rgba(var(--interactive-accent-rgb), 0.22);
+  /* Theme-agnostic: swap the accent pair — Obsidian pairs --interactive-accent
+     with --text-on-accent, so selected text inverts the surrounding bubble
+     (accent bg + on-accent fg → on-accent bg + accent fg). Stays high-contrast
+     on user bubbles, assistant text, and any custom theme the user loads. */
+  background: var(--text-on-accent);
+  color: var(--interactive-accent);
 }
 
 /* ==========================================================================
