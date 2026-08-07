@@ -100,6 +100,7 @@ export class LLMView extends ItemView {
     }
 
     private async processPiRequest(prompt: string) {
+        let streamingEl: HTMLElement | null = null;
         try {
             this.currentAbortController = new AbortController();
             this.setLoading(true);
@@ -113,7 +114,7 @@ export class LLMView extends ItemView {
             });
 
             // Streaming assistant card (chat style: no mode badge)
-            const streamingEl = this.chatHistory.addProgressMessage('', 'chat');
+            streamingEl = this.chatHistory.addProgressMessage('', 'chat');
             let accumulated = '';
 
             const request: LLMRequest = {
@@ -121,13 +122,13 @@ export class LLMView extends ItemView {
                 signal: this.currentAbortController.signal,
                 onStreamChunk: (chunk: string) => {
                     accumulated += chunk;
-                    this.chatHistory.appendToProgressMessage(streamingEl, chunk);
+                    this.chatHistory.appendToProgressMessage(streamingEl!, chunk);
                 },
                 onToolStart: (toolName: string) => {
-                    this.chatHistory.appendToolCall(streamingEl, toolName, false);
+                    this.chatHistory.appendToolCall(streamingEl!, toolName, false);
                 },
                 onToolEnd: (toolName: string, isError: boolean, result?: string) => {
-                    this.chatHistory.appendToolCall(streamingEl, toolName, isError, result);
+                    this.chatHistory.appendToolCall(streamingEl!, toolName, isError, result);
                 },
                 onDialogRequest: async (req) => {
                     this.showOsNotification('SmartPi needs you', `${req.method}: ${req.title || 'decision required'}`);
@@ -159,12 +160,23 @@ export class LLMView extends ItemView {
 
             this.inputArea.setPromptValue('');
         } catch (error) {
+            // Finalize the streaming card so it doesn't stay in the
+            // spinning "running" state after a failure or cancel.
+            const errMsg = error instanceof Error ? error.message : String(error);
+            if (streamingEl) {
+                streamingEl.removeClass('llm-progress-message');
+                const textEl = streamingEl.querySelector('.llm-progress-text');
+                if (textEl && !textEl.textContent) {
+                    textEl.textContent = `⚠️ ${error.name === 'AbortError' ? 'Request cancelled' : `Request failed: ${errMsg}`}`;
+                }
+                streamingEl.addClass('llm-progress-complete');
+            }
             if (error.name === 'AbortError') {
                 this.inputArea.showCancelled();
                 new Notice('Request cancelled');
             } else {
                 console.error('SmartPi request failed:', error);
-                new Notice('SmartPi request failed: ' + (error instanceof Error ? error.message : String(error)));
+                new Notice('SmartPi request failed: ' + errMsg);
             }
         } finally {
             this.currentAbortController = undefined;

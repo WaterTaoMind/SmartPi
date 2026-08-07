@@ -375,6 +375,17 @@ export class PiAgentService {
             this.currentReject = undefined;
         }
 
+        // Clear all per-request callbacks: the process is gone, so any
+        // in-flight run can never produce another event. Leaving these
+        // set would retain stale references and leave the UI dangling.
+        this.currentStreamCallback = undefined;
+        this.currentToolStartCallback = undefined;
+        this.currentToolEndCallback = undefined;
+        this.currentDialogCallback = undefined;
+        this.currentNotifyCallback = undefined;
+        this.currentSettledCallback = undefined;
+        this.accumulatedText = '';
+
         this.cleanup();
     }
 
