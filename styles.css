@@ -50,6 +50,16 @@ body {
   height: 100%;
   padding: 12px;
   background: var(--background-primary);
+  /* Obsidian sets body { user-select: none } globally; restore text selection
+     for the chat surface so messages can be selected/copied. */
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Keep interactive controls (buttons, icons) non-selectable inside the chat */
+.llm-chat-view button {
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .llm-chat-container {
