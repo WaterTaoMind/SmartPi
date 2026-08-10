@@ -1,7 +1,7 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as readline from 'readline';
 import { App, MarkdownView } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, ExtensionUIDialogRequest, ExtensionUIDialogResponse } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState } from '../core/types';
 import { logger } from '../utils/smartLogger';
 import { PathResolver } from '../utils/pathUtils';
 import * as path from 'path';
@@ -32,6 +32,19 @@ interface PiRPCResponse {
  *   supply-chain (npm shrinkwrap preserved), upgrade decoupling.
  * - Long-lived session: reused across messages until reset or timeout.
  * - Events mapped to existing UI callbacks (onStreamChunk, progress).
+ *
+ * Run-based lifecycle (verified against real Pi RPC, Aug 2026):
+ * - 'prompt' while busy FAILS immediately ("Agent is already processing.
+ *   Specify streamingBehavior") — busy sends must be routed to
+ *   'steer' / 'follow_up' instead.
+ * - 'steer' / 'follow_up' always succeed; during a run they queue
+ *   (queue_update events mirror the pending queues).
+ * - One run consumes ALL queued messages (steer interrupts the tool
+ *   plan at the next safe boundary; followUp drains when the agent
+ *   would otherwise stop). A single 'agent_settled' fires when the run
+ *   is truly done -> all in-flight sendRequests settle together.
+ * - 'abort' cancels the current run; queued messages then execute in a
+ *   follow-up run (they are NOT dropped), and settled still fires.
  */
 export class PiAgentService {
     private process: ChildProcess | null = null;
@@ -42,8 +55,6 @@ export class PiAgentService {
     private requestIdCounter: number = 0;
     private pendingResponses: Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }> = new Map();
     private currentStreamCallback?: (chunk: string) => void;
-    private currentResolve?: (value: LLMResponse) => void;
-    private currentReject?: (reason?: any) => void;
     private currentToolStartCallback?: (toolName: string) => void;
     private currentToolEndCallback?: (toolName: string, isError: boolean, result?: string) => void;
     private currentDialogCallback?: (request: ExtensionUIDialogRequest) => Promise<ExtensionUIDialogResponse>;
@@ -51,9 +62,16 @@ export class PiAgentService {
     private currentSettledCallback?: () => void;
     private accumulatedText: string = '';
     private sessionStartTime: number = 0;
-    private abortController?: AbortController;
     private spawnedProvider: string | null = null;
     private spawnedModel: string | null = null;
+
+    // --- Run state: Pi settles ALL queued messages in one agent run, so every
+    // in-flight sendRequest of that run resolves/rejects together at settled.
+    private busy = false;
+    private runFinalText = '';
+    private pendingRequests: Array<{ resolve: (v: LLMResponse) => void; reject: (e: Error) => void }> = [];
+    private queueState: QueueState = { steering: [], followUp: [] };
+    private onQueueChange?: (state: QueueState) => void;
 
     constructor(settings: LLMPluginSettings, private app?: App) {
         this.settings = settings;
@@ -271,6 +289,7 @@ export class PiAgentService {
         const args = [
             '--mode', 'rpc',
             '--session-dir', sessionDir,
+            '--session-id', this.resolveSessionId(),
             '--provider', this.piConfig.provider,
             '--model', this.piConfig.model,
         ];
@@ -368,14 +387,14 @@ export class PiAgentService {
         }
         this.pendingResponses.clear();
 
-        // Reject current streaming request
-        if (this.currentReject) {
-            this.currentReject(error);
-            this.currentResolve = undefined;
-            this.currentReject = undefined;
-        }
+        // Reject all pending stream requests: the process is gone so no
+        // run can ever produce a settled event.
+        const reqs = this.pendingRequests.splice(0);
+        for (const r of reqs) r.reject(error);
+        this.busy = false;
+        this.runFinalText = '';
 
-        // Clear all per-request callbacks: the process is gone, so any
+        // Clear all per-run callbacks: the process is gone, so any
         // in-flight run can never produce another event. Leaving these
         // set would retain stale references and leave the UI dangling.
         this.currentStreamCallback = undefined;
@@ -422,6 +441,33 @@ export class PiAgentService {
         // Default: <vault>/.pi-sessions
         const vaultPath = this.getVaultPath();
         return path.join(vaultPath, '.pi-sessions');
+    }
+
+    /**
+     * Stable per-vault session id so the same conversation survives
+     * process restarts (pi --session-id creates it if missing). Reuses
+     * the most recent session in the dir when one exists (e.g. after a
+     * restart), otherwise falls back to a deterministic vault-based id.
+     */
+    private resolveSessionId(): string {
+        const sessionDir = this.resolveSessionDir();
+        try {
+            const files = fs.readdirSync(sessionDir)
+                .filter(f => f.endsWith('.jsonl'))
+                .sort()
+                .reverse();
+            if (files.length > 0) {
+                // Filename format: <timestamp>_<sessionId>.jsonl
+                const match = files[0].match(/_([0-9a-f-]+)\.jsonl$/);
+                if (match) {
+                    return match[1];
+                }
+            }
+        } catch {
+            // dir missing → fall through to stable id
+        }
+        const vaultPath = this.getVaultPath();
+        return 'obsidian-' + path.basename(vaultPath).toLowerCase().replace(/[^a-z0-9]+/g, '-');
     }
 
     /**
@@ -592,24 +638,33 @@ export class PiAgentService {
                 break;
 
             case 'agent_end':
-                this.handleAgentEnd(event);
+                // One low-level agent run finished — accumulate the final
+                // text snapshot (may be followed by queued continuations).
+                this.runFinalText = this.extractRunText(event);
                 break;
 
             case 'agent_settled':
-                // Agent fully done, no more retries
+                // Agent fully settled: no retry, compaction, or queued
+                // continuation remains. Every in-flight request of the run
+                // resolves together with the run's final text.
+                this.settleRun();
                 if (this.currentSettledCallback) {
                     this.currentSettledCallback();
                     this.currentSettledCallback = undefined;
                 }
                 break;
 
+            case 'queue_update':
+                this.queueState = {
+                    steering: Array.isArray(event.steering) ? event.steering : [],
+                    followUp: Array.isArray(event.followUp) ? event.followUp : [],
+                };
+                this.onQueueChange?.(this.queueState);
+                break;
+
             case 'error':
                 logger.error('❌', `Pi error: ${JSON.stringify(event)}`);
-                if (this.currentReject) {
-                    this.currentReject(new Error(event.errorMessage || 'Pi error'));
-                    this.currentResolve = undefined;
-                    this.currentReject = undefined;
-                }
+                this.failRun(new Error(event.errorMessage || 'Pi error'));
                 break;
 
             case 'extension_ui_request': {
@@ -703,103 +758,169 @@ export class PiAgentService {
     }
 
     /**
-     * Handle agent_end event
+     * Extract assistant text (+ provider run errors) from an agent_end event.
+     * Falls back to accumulated stream text when messages carry no text
+     * blocks (text may stream via message_update only).
      */
-    private handleAgentEnd(event: PiRPCEvent): void {
-        if (this.currentResolve && this.currentReject) {
-            // Extract final text + detect provider-level errors from messages
-            const messages = event.messages || [];
-            let finalText = '';
-            let runError: string | null = null;
+    private extractRunText(event: PiRPCEvent): string {
+        const messages = event.messages || [];
+        let finalText = '';
+        let runError: string | null = null;
 
-            for (const msg of messages) {
-                if (msg.role === 'assistant' && msg.content) {
-                    for (const block of msg.content) {
-                        if (block.type === 'text' && block.text) {
-                            finalText += block.text;
-                        }
+        for (const msg of messages) {
+            if (msg.role === 'assistant' && msg.content) {
+                for (const block of msg.content) {
+                    if (block.type === 'text' && block.text) {
+                        finalText += block.text;
                     }
                 }
-                if (msg.role === 'assistant' && msg.stopReason === 'error' && msg.errorMessage) {
-                    runError = msg.errorMessage;
-                }
             }
-
-            // If no text found in messages, use accumulated
-            if (!finalText && this.accumulatedText) {
-                finalText = this.accumulatedText;
+            if (msg.role === 'assistant' && msg.stopReason === 'error' && msg.errorMessage) {
+                runError = msg.errorMessage;
             }
+        }
 
-            // Fail loudly when the run produced nothing but a provider error —
-            // an empty assistant reply is a silent failure (surface the cause instead)
-            if (!finalText && runError) {
-                logger.error('❌', `Pi agent run failed: ${runError.substring(0, 200)}`);
-                this.currentReject(new Error(`Pi agent run failed: ${runError}`));
-            } else {
-                this.currentResolve({
-                    result: finalText,
-                    conversationId: event.sessionId,
-                });
-            }
+        if (!finalText && this.accumulatedText) {
+            finalText = this.accumulatedText;
+        }
 
-            this.currentResolve = undefined;
-            this.currentReject = undefined;
-            this.currentStreamCallback = undefined;
-            this.currentToolStartCallback = undefined;
-            this.currentToolEndCallback = undefined;
-            this.currentDialogCallback = undefined;
-            // currentNotifyCallback intentionally NOT cleared: agent_settled fires after
-            // agent_end, and the extension emits its completion notify during settled.
-            // notify is a fire-and-forget render channel; sendRequest rebinds it anyway.
-            this.accumulatedText = '';
+        // Fail loudly when the run produced nothing but a provider error —
+        // an empty assistant reply is a silent failure (surface the cause instead)
+        if (!finalText && runError) {
+            logger.error('❌', `Pi agent run failed: ${runError.substring(0, 200)}`);
+            this.failRun(new Error(`Pi agent run failed: ${runError}`));
+            return '';
+        }
+        return finalText;
+    }
+
+    /**
+     * Settle the whole run: resolve every in-flight sendRequest with the
+     * run's final text (Pi delivers all queued messages within one run).
+     */
+    private settleRun(): void {
+        const text = this.runFinalText || this.accumulatedText || '';
+        const reqs = this.pendingRequests.splice(0);
+        this.busy = false;
+        this.runFinalText = '';
+        this.accumulatedText = '';
+        for (const r of reqs) {
+            r.resolve({ result: text });
         }
     }
 
     /**
-     * Send a request to Pi mode
+     * Fail the whole run: reject every in-flight sendRequest (process
+     * death, provider error). The agent may still be consuming queued
+     * messages (abort case), so busy is left as-is unless the caller
+     * clears it explicitly.
      */
-    async sendRequest(request: LLMRequest): Promise<LLMResponse> {
-        await this.ensureProcess();
+    private failRun(error: Error): void {
+        const reqs = this.pendingRequests.splice(0);
+        for (const r of reqs) r.reject(error);
+    }
 
-        // Refresh reading-context file for the extension's before_agent_start hook
+    /**
+     * Abort the in-flight run without killing the process. Queued
+     * messages survive and execute in the follow-up run, so busy stays
+     * true until that run settles.
+     */
+    abortRun(): void {
+        if (!this.busy) return;
+        this.sendCommand({ type: 'abort' }).catch(() => {});
+        this.failRun(new DOMException('Request cancelled', 'AbortError'));
+    }
+
+    /**
+     * True while the agent is processing (prompt accepted, settled not
+     * yet seen). Restarting the plugin spawns an idle process.
+     */
+    isBusy(): boolean {
+        return this.busy;
+    }
+
+    /** Mirror of the agent's pending steer/follow-up queues. */
+    getQueueState(): QueueState {
+        return this.queueState;
+    }
+
+    /** UI hook: fired whenever the pending steer/follow-up queues change. */
+    setQueueHandler(cb: (state: QueueState) => void): void {
+        this.onQueueChange = cb;
+    }
+
+    /**
+     * Send a request to Pi mode.
+     *
+     * Delivery:
+     * - idle: 'prompt' — starts a new run.
+     * - busy + streamingBehavior: 'steer' / 'follow_up' — queued into the
+     *   running agent's message queue.
+     * - busy without behavior: rejects (Pi refuses such prompts).
+     *
+     * The returned promise settles at 'agent_settled' — the single point
+     * where the whole run (including queued steer/followUp messages) is done.
+     */
+    async sendRequest(request: LLMRequest & { streamingBehavior?: 'steer' | 'followUp' }): Promise<LLMResponse> {
+        await this.ensureProcess();
         this.writeObsidianContextFile();
 
-        // Handle abort signal
-        if (request.signal) {
-            this.abortController = { signal: request.signal } as AbortController;
-            request.signal.addEventListener('abort', () => {
-                this.sendCommand({ type: 'abort' }).catch(() => {});
-            });
+        const wasBusy = this.busy;
+        if (wasBusy && !request.streamingBehavior) {
+            throw new Error('Agent is already processing; use steer or followUp for this message.');
         }
 
-        this.accumulatedText = '';
-        this.currentStreamCallback = request.onStreamChunk;
-        this.currentToolStartCallback = request.onToolStart;
-        this.currentToolEndCallback = request.onToolEnd;
-        this.currentDialogCallback = request.onDialogRequest;
-        this.currentNotifyCallback = request.onNotify;
-        this.currentSettledCallback = request.onSettled;
+        this.busy = true;
+        // Run-level callbacks belong to the FIRST request of the run (the
+        // prompt that started it). A queued steer/followUp must NOT overwrite
+        // them: pi delivers all queued messages inside the same run, so their
+        // streamed text/tools continue to flow through the original callbacks.
+        // Overwriting would disconnect the run card from its own stream.
+        if (!wasBusy) {
+            this.runFinalText = '';
+            this.currentStreamCallback = request.onStreamChunk;
+            this.currentToolStartCallback = request.onToolStart;
+            this.currentToolEndCallback = request.onToolEnd;
+            this.currentDialogCallback = request.onDialogRequest;
+            this.currentNotifyCallback = request.onNotify;
+            this.currentSettledCallback = request.onSettled;
+        }
 
-        return new Promise<LLMResponse>(async (resolve, reject) => {
-            this.currentResolve = resolve;
-            this.currentReject = reject;
+        if (request.signal) {
+            request.signal.addEventListener('abort', () => {
+                this.abortRun();
+            }, { once: true });
+        }
 
-            try {
-                // Send the prompt
-                const response = await this.sendCommand({
-                    type: 'prompt',
-                    message: request.prompt,
-                }, 60000);
+        const reqType = wasBusy
+            ? (request.streamingBehavior === 'followUp' ? 'follow_up' : 'steer')
+            : 'prompt';
+        const cmd: any = { type: reqType, message: request.prompt };
+        if (reqType === 'prompt' && request.streamingBehavior) {
+            cmd.streamingBehavior = request.streamingBehavior;
+        }
 
-                if (!response.success) {
-                    reject(new Error(response.error || 'Pi prompt failed'));
-                }
-                // Response will come via events (agent_end)
-            } catch (error) {
-                this.currentResolve = undefined;
-                this.currentReject = undefined;
-                reject(error);
-            }
+        return new Promise<LLMResponse>((resolve, reject) => {
+            const entry = { resolve, reject };
+            this.pendingRequests.push(entry);
+            this.sendCommand(cmd, 60000)
+                .then((response) => {
+                    if (!response.success) {
+                        // Command refused (busy prompt without behavior, or
+                        // preflight rejection) — this request never ran.
+                        const idx = this.pendingRequests.indexOf(entry);
+                        if (idx >= 0) this.pendingRequests.splice(idx, 1);
+                        if (!wasBusy && this.pendingRequests.length === 0) this.busy = false;
+                        reject(new Error(response.error || `${reqType} command failed`));
+                    }
+                    // success: run is live; resolution happens at agent_settled
+                })
+                .catch((e) => {
+                    const idx = this.pendingRequests.indexOf(entry);
+                    if (idx >= 0) this.pendingRequests.splice(idx, 1);
+                    if (!wasBusy && this.pendingRequests.length === 0) this.busy = false;
+                    reject(e);
+                });
         });
     }
 

@@ -1,6 +1,6 @@
 import { ItemView, WorkspaceLeaf, Notice, MarkdownView } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
-import { ChatMessage, LLMRequest, RequestState } from '../core/types';
+import { ChatMessage, LLMRequest, RequestState, QueueState } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
 import { InputArea } from './components/InputArea';
@@ -8,6 +8,12 @@ import { InputArea } from './components/InputArea';
 /**
  * SmartPi chat surface — Pi-only.
  * Streams the Pi agent's reply into a message card and offers copy/insert/append.
+ *
+ * Run-based interaction (Pi queues steer/follow-up in one agent run):
+ * - idle send starts a run card; while the run is active the input stays
+ *   enabled — Enter sends a steer (correction), Alt+Enter a follow-up.
+ * - tool trace, dialogs and notify all render into the active run card.
+ * - the run card finalizes at the single 'agent_settled' point.
  */
 export class LLMView extends ItemView {
     private plugin: LLMPlugin;
@@ -20,6 +26,7 @@ export class LLMView extends ItemView {
         lastRequest: null
     };
     private currentAbortController?: AbortController;
+    private runCardEl: HTMLElement | null = null;
 
     constructor(leaf: WorkspaceLeaf, plugin: LLMPlugin) {
         super(leaf);
@@ -55,12 +62,22 @@ export class LLMView extends ItemView {
         const inputContainer = chatContainer.createDiv();
         this.inputArea = new InputArea(inputContainer, this.app);
 
+        // Pending steer/follow-up queue → hint above the input
+        this.llmService.setQueueHandler((q: QueueState) => {
+            this.inputArea.setQueueHint(q.steering.length, q.followUp.length);
+        });
+
         this.setupEventHandlers();
     }
 
     private setupEventHandlers() {
         this.inputArea.onSendMessage = async () => {
             await this.sendMessage();
+        };
+
+        // Alt+Enter quick-path: send as 排队 (follow-up) regardless of mode
+        this.inputArea.onSendAsQueue = async () => {
+            await this.sendMessage(true);
         };
 
         this.inputArea.onCancelRequest = () => {
@@ -74,7 +91,7 @@ export class LLMView extends ItemView {
         });
     }
 
-    private async sendMessage() {
+    private async sendMessage(quickQueue = false) {
         let prompt = this.inputArea.getPromptValue().trim();
         if (!prompt) return;
 
@@ -96,10 +113,53 @@ export class LLMView extends ItemView {
             prompt = prompt.replace(/@clipboard\b/gi, clipboardContent);
         }
 
-        await this.processPiRequest(prompt);
+        if (this.llmService.isBusy()) {
+            // Agent running: deliver per the picker (⚡插话 / 📌排队)
+            const behavior = quickQueue ? 'followUp' : this.inputArea.getMode();
+            await this.enqueueMessage(prompt, behavior);
+        } else {
+            await this.startNewRun(prompt);
+        }
     }
 
-    private async processPiRequest(prompt: string) {
+    /**
+     * Queue a message into the running agent - ⚡插话 (steer: delivered after
+     * the current tool batch, corrects course) or 📌排队 (follow-up: delivered
+     * when the agent finishes). Renders a marked user bubble only; the agent's
+     * streamed reply and tool trace keep flowing into the run's original card
+     * via the first prompt's callbacks (PiAgentService keeps the run's
+     * callbacks tied to the first request, so a queued message never
+     * overwrites them).
+     */
+    private async enqueueMessage(prompt: string, behavior: 'steer' | 'followUp') {
+        const marker = behavior === 'followUp' ? '📌 排队' : '⚡ 插话';
+        this.chatHistory.addMessage({
+            id: `user-${Date.now()}`,
+            type: 'user',
+            content: `${marker}：${prompt}`,
+            timestamp: new Date()
+        });
+        this.inputArea.setPromptValue('');
+        new Notice(behavior === 'followUp'
+            ? '📌 已排队，Pi 完成当前任务后会执行'
+            : '⚡ 已插话，将打断当前动作');
+
+        this.llmService.sendRequest({
+            prompt,
+            streamingBehavior: behavior,
+            // Stream/tool callbacks are intentionally omitted: the run's
+            // callbacks belong to the first prompt and stay attached to it.
+            // Dialog/notify still forwarded in case the queued message is the
+            // one that triggers a decision point mid-run.
+            onDialogRequest: async (req) => this.handleDialogRequest(req),
+            onNotify: (req) => this.handleNotify(req),
+        }).catch(() => {
+            // The run's own promise (startNewRun) surfaces failures; a queued
+            // message that outlives it settles silently into the run result.
+        });
+    }
+
+    private async startNewRun(prompt: string) {
         let streamingEl: HTMLElement | null = null;
         try {
             this.currentAbortController = new AbortController();
@@ -112,9 +172,13 @@ export class LLMView extends ItemView {
                 content: prompt,
                 timestamp: new Date()
             });
+            // Clear the input immediately so the user sees the send took effect
+            // and can type a follow-up (steer/followUp) while the run streams.
+            this.inputArea.setPromptValue('');
 
             // Streaming assistant card (chat style: no mode badge)
             streamingEl = this.chatHistory.addProgressMessage('', 'chat');
+            this.runCardEl = streamingEl;
             let accumulated = '';
 
             const request: LLMRequest = {
@@ -130,22 +194,9 @@ export class LLMView extends ItemView {
                 onToolEnd: (toolName: string, isError: boolean, result?: string) => {
                     this.chatHistory.appendToolCall(streamingEl!, toolName, isError, result);
                 },
-                onDialogRequest: async (req) => {
-                    this.showOsNotification('SmartPi needs you', `${req.method}: ${req.title || 'decision required'}`);
-                    const { promise } = this.chatHistory.addInteractionCard(req);
-                    return promise;
-                },
-                onNotify: (req) => {
-                    // open_note: mobile payload → open the note in the workspace instead of notifying.
-                    const openPayload = this.parseOpenNotePayload(req.message);
-                    if (openPayload) {
-                        this.openNoteInWorkspace(openPayload.path);
-                        return;
-                    }
-                    // Pi extension fire-and-forget notify (ctx.ui.notify) → OS notification / Notice.
-                    this.showOsNotification(req.title || 'SmartPi', req.message || '');
-                },
-                // V3: settled completion notification is driven by the obsidian-vault
+                onDialogRequest: async (req) => this.handleDialogRequest(req),
+                onNotify: (req) => this.handleNotify(req),
+                // Settled completion notification is driven by the obsidian-vault
                 // extension (agent_settled -> ctx.ui.notify), not hardcoded here.
             };
 
@@ -154,7 +205,7 @@ export class LLMView extends ItemView {
                 throw new Error(response.error);
             }
 
-            const finalText = response.result || accumulated || '_(no response)_';
+            const finalText = accumulated || response.result || '_(no response)_';
 
             // Finalize the streaming card: render markdown + add action buttons
             streamingEl.removeClass('llm-progress-message');
@@ -163,8 +214,6 @@ export class LLMView extends ItemView {
                 textEl.innerHTML = this.chatHistory.renderMarkdown(finalText);
             }
             this.chatHistory.addActionButtonsToMessage(streamingEl, finalText);
-
-            this.inputArea.setPromptValue('');
         } catch (error) {
             // Finalize the streaming card so it doesn't stay in the
             // spinning "running" state after a failure or cancel.
@@ -187,7 +236,29 @@ export class LLMView extends ItemView {
         } finally {
             this.currentAbortController = undefined;
             this.setLoading(false);
+            // Run is settled (or failed/cancelled): drop the reference so a
+            // subsequent startNewRun starts fresh. Late stream deltas after
+            // this point are impossible - settleRun/failRun already resolved
+            // every pending request of this run.
+            this.runCardEl = null;
         }
+    }
+
+private async handleDialogRequest(req: any): Promise<any> {
+        this.showOsNotification('SmartPi needs you', `${req.method}: ${req.title || 'decision required'}`);
+        const { promise } = this.chatHistory.addInteractionCard(req);
+        return promise;
+    }
+
+    private handleNotify(req: any): void {
+        // open_note: mobile payload → open the note in the workspace instead of notifying.
+        const openPayload = this.parseOpenNotePayload(req.message);
+        if (openPayload) {
+            this.openNoteInWorkspace(openPayload.path);
+            return;
+        }
+        // Pi extension fire-and-forget notify (ctx.ui.notify) → OS notification / Notice.
+        this.showOsNotification(req.title || 'SmartPi', req.message || '');
     }
 
     private handleChatAction(action: string, content: string) {

@@ -1142,6 +1142,23 @@ body {
   overflow: visible;
 }
 
+/* --- Run status strip + delivery-mode toggle (visible only while running) --- */
+.llm-run-status {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  background: var(--llm-accent-softer);
+  border-radius: var(--llm-radius-sm);
+  padding: 4px 8px;
+  margin-bottom: 2px;
+}
+
+.llm-mode-toggle {
+  display: flex;
+  gap: 4px;
+  margin-right: auto; /* Push send button to the right */
+}
+
 /* --- Mode selector (Chat / Agent / Council) --- */
 .llm-mode-selector {
   position: relative;

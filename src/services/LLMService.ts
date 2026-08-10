@@ -1,5 +1,5 @@
 import { App } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, QueueState } from '../core/types';
 import { PiAgentService } from './PiAgentService';
 
 /**
@@ -24,6 +24,21 @@ export class LLMService {
 
     async isAvailable(): Promise<boolean> {
         return this.piAgentService.isAvailable();
+    }
+
+    /** True while the Pi agent is processing a run (prompt/settled window). */
+    isBusy(): boolean {
+        return this.piAgentService.isBusy();
+    }
+
+    /** Subscribe to pending steer/follow-up queue changes. */
+    setQueueHandler(cb: (state: QueueState) => void): void {
+        this.piAgentService.setQueueHandler(cb);
+    }
+
+    /** Cancel the in-flight run (queued messages survive and execute after). */
+    abortRun(): void {
+        this.piAgentService.abortRun();
     }
 
     resetConversation(): void {

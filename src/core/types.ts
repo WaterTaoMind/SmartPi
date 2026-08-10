@@ -21,7 +21,7 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
         enabled: true,
         piPath: 'pi',
         provider: 'omniroute',
-        model: 'baseten/deepseek-ai/DeepSeek-V4-Flash-0731',
+        model: 'oc/deepseek-v4-flash-free',
         sessionDir: '',
         extensionsDir: '',
         autoApproveProjectTrust: true,
@@ -52,6 +52,13 @@ export interface ChatMessage {
 export interface LLMRequest {
     prompt: string;
     signal?: AbortSignal;
+    /**
+     * How to deliver this message when the agent is already running:
+     * - 'steer': queue for delivery after the current tool batch, before the next LLM call
+     *           (interrupts the agent's remaining tool plan).
+     * - 'followUp': queue for delivery when the agent finishes all work.
+     */
+    streamingBehavior?: 'steer' | 'followUp';
     onStreamChunk?: (chunk: string) => void;
     onToolStart?: (toolName: string) => void;
     onToolEnd?: (toolName: string, isError: boolean, result?: string) => void;
@@ -59,6 +66,12 @@ export interface LLMRequest {
     /** Pi extension fire-and-forget notify (ctx.ui.notify) → surface as OS notification / Notice. */
     onNotify?: (request: ExtensionUIDialogRequest) => void;
     onSettled?: () => void;
+}
+
+/** Mirror of Pi's pending steer/follow-up queues (driven by queue_update events). */
+export interface QueueState {
+    steering: string[];
+    followUp: string[];
 }
 
 export interface ExtensionUIDialogRequest {
