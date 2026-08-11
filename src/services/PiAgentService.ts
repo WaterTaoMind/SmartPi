@@ -64,6 +64,14 @@ export class PiAgentService {
     private sessionStartTime: number = 0;
     private spawnedProvider: string | null = null;
     private spawnedModel: string | null = null;
+    /**
+     * Id of the session the user is actively in. Learned from the newest
+     * jsonl's session header on spawn, and updated by resetConversation()
+     * after a new_session RPC. Read by resolveSessionId() so that a restart
+     * reattaches to THIS conversation instead of whichever jsonl happens to
+     * be newest on disk (which would resurrect a stale one after 🧹).
+     */
+    private currentSessionId: string | null = null;
 
     // --- Run state: Pi settles ALL queued messages in one agent run, so every
     // in-flight sendRequest of that run resolves/rejects together at settled.
@@ -280,6 +288,7 @@ export class PiAgentService {
 
         const piPath = await this.resolvePiPath();
         const sessionDir = this.resolveSessionDir();
+        const sessionId = this.resolveSessionId();
 
         // Ensure session directory exists
         if (!fs.existsSync(sessionDir)) {
@@ -289,7 +298,7 @@ export class PiAgentService {
         const args = [
             '--mode', 'rpc',
             '--session-dir', sessionDir,
-            '--session-id', this.resolveSessionId(),
+            '--session-id', sessionId,
             '--provider', this.piConfig.provider,
             '--model', this.piConfig.model,
         ];
@@ -341,6 +350,51 @@ export class PiAgentService {
 
         // Wait for RPC to be ready by sending a get_state probe
         await this.waitForReady();
+        // Adopt the spawned id as the active session so a later restart
+        // reattaches to it (see resolveSessionId).
+        this.currentSessionId = sessionId;
+    }
+
+    /**
+     * Read the session id from a jsonl's header line (first line).
+     * Returns null on any IO/parse failure.
+     */
+    private readSessionIdFromFile(jsonlPath: string): string | null {
+        try {
+            const fd = fs.openSync(jsonlPath, 'r');
+            const buf = Buffer.alloc(4096);
+            const n = fs.readSync(fd, buf, 0, 4096, 0);
+            fs.closeSync(fd);
+            const firstLine = buf.subarray(0, n).toString('utf-8').split('\n')[0];
+            const header = JSON.parse(firstLine);
+            return header?.type === 'session' && typeof header.id === 'string' ? header.id : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Keep currentSessionId in sync with the newest jsonl's header. This is
+     * how we learn the UUID Pi generated for a `new_session` (that file only
+     * appears after the next prompt, with a Pi-chosen id we never see over
+     * RPC). Runs once per sendRequest; cheap (one readdir + 4KB read).
+     */
+    private adoptSessionIdFromDisk(): void {
+        try {
+            const dir = this.resolveSessionDir();
+            const latest = fs.readdirSync(dir)
+                .filter(f => f.endsWith('.jsonl'))
+                .sort()
+                .pop();
+            if (!latest) return;
+            const id = this.readSessionIdFromFile(path.join(dir, latest));
+            if (id && id !== this.currentSessionId) {
+                logger.debug('🔗', `Adopted session id ${id} from ${latest}`);
+                this.currentSessionId = id;
+            }
+        } catch {
+            // best-effort
+        }
     }
 
     /**
@@ -429,6 +483,9 @@ export class PiAgentService {
             this.process.kill('SIGTERM');
             this.cleanup();
         }
+        // currentSessionId intentionally survives shutdown: it is what makes a
+        // later respawn reattach to the same conversation. It is only replaced
+        // when the user explicitly starts a new session (resetConversation).
     }
 
     /**
@@ -445,11 +502,17 @@ export class PiAgentService {
 
     /**
      * Stable per-vault session id so the same conversation survives
-     * process restarts (pi --session-id creates it if missing). Reuses
-     * the most recent session in the dir when one exists (e.g. after a
-     * restart), otherwise falls back to a deterministic vault-based id.
+     * process restarts (pi --session-id creates it if missing). Priority:
+     * 1. currentSessionId (the session the user is actively in — restart
+     *    reattaches to it instead of whichever jsonl is newest on disk)
+     * 2. most recent .jsonl in the session dir (first run, or before the
+     *    session header has been read yet)
+     * 3. deterministic vault-based fallback
      */
     private resolveSessionId(): string {
+        if (this.currentSessionId) {
+            return this.currentSessionId;
+        }
         const sessionDir = this.resolveSessionDir();
         try {
             const files = fs.readdirSync(sessionDir)
@@ -788,7 +851,13 @@ export class PiAgentService {
         // an empty assistant reply is a silent failure (surface the cause instead)
         if (!finalText && runError) {
             logger.error('❌', `Pi agent run failed: ${runError.substring(0, 200)}`);
-            this.failRun(new Error(`Pi agent run failed: ${runError}`));
+            // Session-full errors (OpenCode 800-message cap) get an actionable
+            // hint so the user knows the 🧹 button is the way out, not a retry.
+            const isSessionFull = /chat_history_too_large|message_limit|payload_too_large/i.test(runError);
+            const hint = isSessionFull
+                ? ' — 会话已达消息上限，点输入框左侧的 🧹 按钮开启新会话即可继续（旧记录保留）。'
+                : '';
+            this.failRun(new Error(`Pi agent run failed: ${runError}${hint}`));
             return '';
         }
         return finalText;
@@ -864,6 +933,7 @@ export class PiAgentService {
     async sendRequest(request: LLMRequest & { streamingBehavior?: 'steer' | 'followUp' }): Promise<LLMResponse> {
         await this.ensureProcess();
         this.writeObsidianContextFile();
+        this.adoptSessionIdFromDisk();
 
         const wasBusy = this.busy;
         if (wasBusy && !request.streamingBehavior) {
@@ -925,19 +995,45 @@ export class PiAgentService {
     }
 
     /**
-     * Reset conversation (start new session)
+     * Reset conversation (start new session).
+     *
+     * Two paths:
+     * - Process running & ready: RPC `new_session`. Pi rebinds to a fresh
+     *   session; the new jsonl is created lazily on the next message
+     *   (verified on 0.84.1: get_state.sessionFile switches to a new UUID,
+     *   but the file itself only appears after the next prompt). We then
+     *   learn the new id from the jsonl header so a restart reattaches.
+     * - No process (or RPC fails): force a fresh random id and respawn.
+     *   resolveSessionId() would otherwise pick the most recent jsonl — i.e.
+     *   respawning after the user asked for a NEW session would silently
+     *   resurrect the old one (the "413 chat_history_too_large" trap: the
+     *   reset looked successful but the next prompt carried the old history).
      */
     async resetConversation(): Promise<void> {
         if (this.process && this.isReady) {
             try {
                 await this.sendCommand({ type: 'new_session' });
-                logger.info('🧹', 'Pi session reset');
+                // new_session succeeded — clear the active id now; it will be
+                // re-learned from the new jsonl's header on the next message
+                // (see note in sendRequest). Until then a restart falls back
+                // to "newest jsonl", which is briefly the OLD file — but Pi
+                // itself has already rebound to the new session, so the next
+                // spawn's --session-id (old id) just reopens an empty session.
+                this.currentSessionId = null;
+                logger.info('🧹', 'Pi session reset via RPC');
+                this.accumulatedText = '';
+                return;
             } catch (e) {
-                logger.warn('⚠️', `Failed to reset Pi session: ${e}`);
-                // Force restart
+                logger.warn('⚠️', `new_session RPC failed (${e}); forcing respawn with fresh id`);
                 this.shutdown();
             }
         }
+        // No live process: spawn fresh with an id that is NOT the latest jsonl.
+        // crypto.randomUUID is available in Obsidian's node integration.
+        this.currentSessionId =
+            'obsidian-' + (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+        await this.ensureProcess();
         this.accumulatedText = '';
+        logger.info('🧹', 'Pi session reset via fresh spawn');
     }
 }

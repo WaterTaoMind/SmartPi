@@ -1,5 +1,5 @@
 import { App } from 'obsidian';
-import { SendIcon, StopIcon } from '../../constants/icons';
+import { SendIcon, StopIcon, NewSessionIcon } from '../../constants/icons';
 
 /**
  * SmartPi input area — Pi-only.
@@ -24,11 +24,13 @@ export class InputArea {
     private modeToggleEl: HTMLElement;
     private insertBtn: HTMLButtonElement;
     private queueBtn: HTMLButtonElement;
+    private newSessionBtn: HTMLButtonElement;
     private mode: 'kick' | 'queue' = 'kick';
 
     public onSendMessage: () => void = () => {};
     public onSendAsQueue: () => void = () => {};
     public onCancelRequest: () => void = () => {};
+    public onNewSession: () => void = () => {};
 
     constructor(container: HTMLElement, private app: App) {
         this.container = container;
@@ -65,6 +67,16 @@ export class InputArea {
 
         this.insertBtn.addEventListener('click', () => this.setMode('kick'));
         this.queueBtn.addEventListener('click', () => this.setMode('queue'));
+
+        // New-session: a low-profile always-visible affordance (state change
+        // is human-triggered per the "纯被动工具" positioning). Disabled while
+        // a run is in flight (a session reset mid-run would orphan it).
+        this.newSessionBtn = controls.createEl('button', {
+            cls: 'llm-new-session-button',
+            attr: { 'data-tooltip': '开启新会话（清空当前上下文，旧记录保留在 .pi-sessions）' }
+        });
+        this.newSessionBtn.innerHTML = NewSessionIcon;
+        this.newSessionBtn.addEventListener('click', () => this.onNewSession());
 
         this.sendButton = controls.createEl('button', {
             cls: 'llm-unified-send-button',
@@ -114,6 +126,7 @@ export class InputArea {
 
     setLoading(loading: boolean): void {
         this.loading = loading;
+        this.newSessionBtn.disabled = loading; // never reset mid-run
         if (loading) {
             this.sendButton.innerHTML = StopIcon;
             this.sendButton.setAttribute('data-tooltip', '停止当前任务');

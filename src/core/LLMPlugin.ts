@@ -29,6 +29,23 @@ export class LLMPlugin extends Plugin {
             name: 'Open SmartPi',
             callback: () => this.activateView(),
         });
+        this.addCommand({
+            id: 'new-session',
+            name: 'SmartPi: New session (clear conversation context)',
+            callback: () => {
+                const leaf = this.app.workspace.getLeavesOfType('llm-view')[0];
+                const view = leaf?.view;
+                if (view instanceof LLMView) {
+                    view.confirmAndResetSession();
+                } else {
+                    // Panel not open: reveal it first so the confirm modal has context.
+                    this.activateView().then(() => {
+                        const v = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+                        if (v instanceof LLMView) v.confirmAndResetSession();
+                    });
+                }
+            },
+        });
 
         this.styleManager.applyStyles();
 

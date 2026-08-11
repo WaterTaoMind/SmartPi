@@ -1,9 +1,11 @@
-import { ItemView, WorkspaceLeaf, Notice, MarkdownView } from 'obsidian';
+import { ItemView, WorkspaceLeaf, Notice, MarkdownView, Modal, Setting, App } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
 import { ChatMessage, LLMRequest, RequestState, QueueState } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
 import { InputArea } from './components/InputArea';
+import * as fs from 'fs';
+import * as path from 'path';
 
 /**
  * SmartPi chat surface — Pi-only.
@@ -51,6 +53,7 @@ export class LLMView extends ItemView {
         containerEl.empty();
         containerEl.addClass('llm-chat-view');
         this.createChatInterface(containerEl);
+        this.restoreRecentTurns();
     }
 
     private createChatInterface(container: HTMLElement) {
@@ -84,11 +87,119 @@ export class LLMView extends ItemView {
             this.cancelCurrentRequest();
         };
 
+        this.inputArea.onNewSession = () => {
+            this.confirmAndResetSession();
+        };
+
         // Copy / insert / prepend / append action buttons dispatched by ChatHistory
         this.chatHistory.container.addEventListener('llm-action', (event: CustomEvent) => {
             const { action, content } = event.detail;
             this.handleChatAction(action, content);
         });
+    }
+
+/**
+     * Re-render a few recent conversation ROUNDS from the current session
+     * jsonl, so reopening the panel never lands on a lying "blank = new chat"
+     * state. Purely presentational (read-only replay): Pi's own context is
+     * untouched, the session continues regardless.
+     *
+     * Scope is deliberately small (last 3 full user→assistant rounds) — this
+     * is a "where was I" cue, not a history browser; cognitive load stays low
+     * and render stays instant. An incomplete last round (user message with no
+     * reply yet, e.g. right after a session-full error) is shown as-is.
+     * Best-effort: any parse/IO failure just leaves the panel empty (same as
+     * before this feature existed).
+     */
+    private restoreRecentTurns(maxRounds = 3): void {
+        try {
+            const file = this.latestSessionFile();
+            if (!file) return;
+            const raw = fs.readFileSync(file, 'utf-8');
+            const lines = raw.split('\n');
+
+            const restored: ChatMessage[] = [];
+            // Walk backwards assembling full rounds: the latest prose-bearing
+            // assistant message seen so far pairs with the next user message
+            // we hit (in file order that assistant follows the user).
+            let currentAssistant: { content: string; timestamp: number } | null = null;
+            let rounds = 0;
+            for (let i = lines.length - 1; i >= 0 && rounds < maxRounds; i--) {
+                const line = lines[i];
+                if (!line) continue;
+                let e: any;
+                try { e = JSON.parse(line); } catch { continue; }
+                if (e?.type !== 'message') continue;
+                const m = e.message;
+                if (m?.role === 'assistant') {
+                    const text = this.extractText(m.content);
+                    // Only the FIRST (newest, since we scan backwards) prose
+                    // reply of a round is kept — later scans would overwrite
+                    // it with OLDER ones.
+                    if (text && !currentAssistant) {
+                        currentAssistant = { content: text, timestamp: m.timestamp ?? 0 };
+                    }
+                    // tool-only assistant turns (no prose) are skipped
+                } else if (m?.role === 'user') {
+                    const text = this.extractText(m.content);
+                    if (!text) continue;
+                    // This round: assistant (if any) then user, in file order.
+                    if (currentAssistant) {
+                        restored.unshift({
+                            id: `restored-asst-${currentAssistant.timestamp}`,
+                            type: 'assistant',
+                            content: currentAssistant.content,
+                            timestamp: new Date(currentAssistant.timestamp),
+                        });
+                        currentAssistant = null; // never pair across rounds
+                    }
+                    restored.unshift({
+                        id: `restored-user-${m.timestamp ?? i}`,
+                        type: 'user',
+                        content: text,
+                        timestamp: new Date(m.timestamp ?? Date.now()),
+                    });
+                    rounds++;
+                }
+            }
+
+            if (restored.length > 0) {
+                this.chatHistory.addRestoredDivider(file);
+                for (const msg of restored) {
+                    this.chatHistory.addMessage(msg, (c) => this.chatHistory.renderMarkdown(c));
+                }
+            }
+        } catch {
+            // degrade silently: empty panel is the pre-feature behavior
+        }
+    }
+
+    /** Concatenate the text blocks of a Pi message content array. */
+    private extractText(content: any): string {
+        if (typeof content === 'string') return content.trim();
+        if (!Array.isArray(content)) return '';
+        return content
+            .filter((c: any) => c?.type === 'text' && typeof c.text === 'string')
+            .map((c: any) => c.text)
+            .join('\n')
+            .trim();
+    }
+
+    /** Most recent *.jsonl in <vault>/.pi-sessions, or null. */
+    private latestSessionFile(): string | null {
+        try {
+            const adapter: any = this.app.vault.adapter;
+            const vaultPath: string = adapter?.basePath;
+            if (!vaultPath) return null;
+            const dir = path.join(vaultPath, '.pi-sessions');
+            const latest = fs.readdirSync(dir)
+                .filter(f => f.endsWith('.jsonl'))
+                .sort()
+                .pop();
+            return latest ? path.join(dir, latest) : null;
+        } catch {
+            return null;
+        }
     }
 
     private async sendMessage(quickQueue = false) {
@@ -366,6 +477,46 @@ private async handleDialogRequest(req: any): Promise<any> {
     }
 
     /**
+     * Human-triggered session reset ("纯被动工具": state changes are always
+     * explicit user actions, never automatic). Confirms first because the
+     * current context is dropped (session JSONL itself is kept on disk, and
+     * the chat transcript visible in the panel can optionally be archived
+     * into the vault as a note before wiping the screen).
+     */
+    public confirmAndResetSession() {
+        if (this.llmService.isBusy()) {
+            new Notice('Agent is running — stop it before starting a new session.');
+            return;
+        }
+        new NewSessionModal(this.app, async (archive) => {
+            try {
+                if (archive) await this.archiveTranscript();
+                await this.llmService.resetConversation();
+                this.chatHistory.clear();
+                new Notice('🧹 新会话已开始' + (archive ? '（旧对话已存为笔记）' : ''));
+            } catch (e) {
+                new Notice('Failed to start new session: ' + (e instanceof Error ? e.message : String(e)));
+            }
+        }).open();
+    }
+
+    /**
+     * Save the visible chat transcript as a vault note before wiping it.
+     * Best-effort: failures degrade to a Notice, never block the reset.
+     */
+    private async archiveTranscript(): Promise<void> {
+        const text = this.chatHistory.getTranscriptMarkdown();
+        if (!text || !text.trim()) return;
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const path = `.pi-sessions/archives/chat-${stamp}.md`;
+        await this.app.vault.create(path, text).catch(async () => {
+            // Folder missing → create then retry once
+            await this.app.vault.createFolder('.pi-sessions/archives').catch(() => {});
+            await this.app.vault.create(path, text);
+        });
+    }
+
+    /**
      * Parse an open_note notification payload sent by the Pi extension
      * (format: "open_note:" + JSON.stringify({ path })).
      */
@@ -417,5 +568,38 @@ private async handleDialogRequest(req: any): Promise<any> {
             new Notice('Failed to read clipboard. Please check clipboard permissions.');
             return null;
         }
+    }
+}
+
+/**
+ * Confirm-before-reset for a new session. Offers an optional one-click
+ * archive of the current transcript into the vault before wiping the panel.
+ */
+class NewSessionModal extends Modal {
+    constructor(app: App, private onConfirm: (archive: boolean) => void) {
+        super(app);
+    }
+
+    onOpen() {
+        const { contentEl } = this;
+        contentEl.createEl('h3', { text: '开启新会话？' });
+        contentEl.createEl('p', {
+            text: '当前对话上下文将被清空（Pi 侧的会话记录仍保留在 .pi-sessions/*.jsonl，不会删除）。'
+        });
+        new Setting(contentEl)
+            .addButton(btn => btn
+                .setButtonText('存档并开新会话')
+                .setCta()
+                .onClick(() => { this.close(); this.onConfirm(true); }))
+            .addButton(btn => btn
+                .setButtonText('直接开新会话')
+                .onClick(() => { this.close(); this.onConfirm(false); }))
+            .addButton(btn => btn
+                .setButtonText('取消')
+                .onClick(() => this.close()));
+    }
+
+    onClose() {
+        this.contentEl.empty();
     }
 }

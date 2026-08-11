@@ -1352,6 +1352,48 @@ body {
   filter: brightness(1.08);
 }
 
+/* --- New session button: low-profile, always-visible affordance --- */
+.llm-new-session-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  flex: 0 0 auto;
+  background: transparent;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color var(--llm-dur) ease, border-color var(--llm-dur) ease;
+}
+
+.llm-new-session-button:hover {
+  color: var(--text-normal);
+  border-color: var(--text-muted);
+}
+
+.llm-new-session-button:disabled {
+  color: var(--text-faint);
+  cursor: not-allowed;
+  border-color: var(--background-modifier-border);
+}
+
+.llm-new-session-button svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* --- "接上次的对话" divider: quiet cue that the tail above is a replay --- */
+.llm-restored-divider {
+  text-align: center;
+  font-size: 11px;
+  color: var(--text-faint);
+  padding: 6px 0 2px;
+  user-select: none;
+}
+
 /* --- Status line ("Thinking...") --- */
 .llm-status-text {
   font-size: 11.5px;

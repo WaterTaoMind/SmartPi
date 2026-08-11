@@ -41,8 +41,9 @@ export class LLMService {
         this.piAgentService.abortRun();
     }
 
-    resetConversation(): void {
-        this.piAgentService.resetConversation();
+    /** Start a fresh Pi session (previous session JSONL is kept on disk). */
+    async resetConversation(): Promise<void> {
+        await this.piAgentService.resetConversation();
     }
 
     shutdown(): void {

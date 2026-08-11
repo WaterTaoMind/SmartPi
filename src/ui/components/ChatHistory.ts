@@ -25,6 +25,17 @@ export class ChatHistory {
     }
 
     /**
+     * Subtle divider marking the boundary between a restored-from-disk tail
+     * and anything sent after. Keeps the "where was I" replay honest about
+     * what it is (a read-only echo), without shouting.
+     */
+    addRestoredDivider(sessionFile: string): void {
+        const el = this.container.createDiv({ cls: 'llm-restored-divider' });
+        const name = sessionFile.split('/').pop()?.replace(/\.jsonl$/, '') ?? '';
+        el.setText(`— 接上次的对话（${name.slice(0, 10)}…）—`);
+    }
+
+    /**
      * Render an inline interaction card (question/confirm/input/editor) in the chat flow.
      * Unlike a modal, the card lives inside the conversation so the user sees the
      * surrounding context — Claude Code style. Resolves to an ExtensionUIDialogResponse
@@ -923,6 +934,29 @@ export class ChatHistory {
     clear() {
         this.messages = [];
         this.container.empty();
+    }
+
+    /**
+     * Flat markdown transcript of the visible conversation, for archiving a
+     * session into a vault note before starting a fresh one.
+     */
+    public getTranscriptMarkdown(): string {
+        const lines: string[] = [
+            '---',
+            `date: ${new Date().toISOString().split('T')[0]}`,
+            'type: smartpi-chat-archive',
+            'source: smartpi',
+            '---',
+            '',
+            '# SmartPi 会话存档',
+            ''
+        ];
+        for (const m of this.messages) {
+            const who = m.type === 'user' ? '**我**' : '**SmartPi**';
+            const ts = m.timestamp instanceof Date ? m.timestamp.toLocaleString() : String(m.timestamp);
+            lines.push(`### ${who} · ${ts}`, '', m.content, '');
+        }
+        return lines.join('\n');
     }
 
     getMessages(): ChatMessage[] {
