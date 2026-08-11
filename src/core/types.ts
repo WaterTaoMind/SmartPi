@@ -1,7 +1,10 @@
 // SmartPi is a Pi-only plugin: types are scoped to the Pi coding agent.
 
+export type AgentBackend = 'pi' | 'prime';
+
 export interface PiModeConfig {
     enabled: boolean;                      // Enable/disable the Pi agent
+    agentBackend: AgentBackend;            // Agent CLI to spawn: 'pi' (default) or 'prime' (experimental)
     piPath: string;                        // Path to pi binary (default "pi", auto-resolved)
     provider: string;                      // LLM provider for Pi (e.g., "omniroute")
     model: string;                         // Model ID for Pi (provider-specific format)
@@ -19,6 +22,7 @@ export interface LLMPluginSettings {
 export const DEFAULT_SETTINGS: LLMPluginSettings = {
     piModeConfig: {
         enabled: true,
+        agentBackend: 'pi',
         piPath: 'pi',
         provider: 'omniroute',
         model: 'oc/deepseek-v4-flash-free',

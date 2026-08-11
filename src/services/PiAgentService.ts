@@ -1,7 +1,7 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as readline from 'readline';
 import { App, MarkdownView } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState } from '../core/types';
 import { logger } from '../utils/smartLogger';
 import { PathResolver } from '../utils/pathUtils';
 import * as path from 'path';
@@ -72,6 +72,27 @@ export class PiAgentService {
      * be newest on disk (which would resurrect a stale one after 🧹).
      */
     private currentSessionId: string | null = null;
+    /** The --session-id passed to the pi subprocess (pi backend only). */
+    private sessionIdForSpawn: string | null = null;
+    /** True right after a fresh-spawn reset: prime must NOT switch_session back to the old jsonl. */
+    private skipSessionResume = false;
+
+    // --- Backend-aware helpers (pi vs prime-agent) ---
+
+    /** The CLI binary name to spawn. */
+    private get agentBinary(): string {
+        return this.piConfig.agentBackend === 'prime' ? 'prime-agent' : 'pi';
+    }
+
+    /** True when running the Prime Agent backend. */
+    private get isPrime(): boolean {
+        return this.piConfig.agentBackend === 'prime';
+    }
+
+    /** Prime-agent uses agent_end as the final event (no agent_settled). */
+    private get settleOnAgentEnd(): boolean {
+        return this.isPrime;
+    }
 
     // --- Run state: Pi settles ALL queued messages in one agent run, so every
     // in-flight sendRequest of that run resolves/rejects together at settled.
@@ -90,56 +111,64 @@ export class PiAgentService {
      * Update settings (called when settings change)
      */
     updateSettings(settings: LLMPluginSettings): void {
+        const oldBackend = this.piConfig.agentBackend;
         this.settings = settings;
         this.piConfig = settings.piModeConfig;
         if (this.process) {
+            const backendChanged = oldBackend !== this.piConfig.agentBackend;
             const configChanged = this.spawnedProvider !== this.piConfig.provider
                 || this.spawnedModel !== this.piConfig.model;
-            if (configChanged || this.isSessionStale()) {
+            if (backendChanged || configChanged || this.isSessionStale()) {
                 this.shutdown();
             }
         }
     }
 
     /**
-     * Check if Pi mode is available
+     * Check if agent mode is available
      */
     async isAvailable(): Promise<boolean> {
         if (!this.piConfig.enabled) {
-            logger.warn('⚠️', 'Pi mode disabled in settings');
+            logger.warn('⚠️', `${this.isPrime ? 'Prime Agent' : 'Pi'} mode disabled in settings`);
             return false;
         }
 
         try {
-            const piPath = await this.resolvePiPath();
-            const exists = fs.existsSync(piPath) || piPath === 'pi'; // 'pi' means rely on PATH
+            const binPath = await this.resolvePiPath();
+            const exists = fs.existsSync(binPath) || binPath === 'pi' || binPath === 'prime-agent';
             if (!exists) {
-                logger.warn('⚠️', `Pi binary not found: ${piPath}`);
+                logger.warn('⚠️', `Agent binary not found: ${binPath}`);
             }
             return exists;
         } catch (e) {
-            logger.error('❌', `Pi availability check failed: ${e}`);
+            logger.error('❌', `Agent availability check failed: ${e}`);
             return false;
         }
     }
 
     private resolvedPiPath: string | null = null;
+    private resolvedForBackend: AgentBackend | null = null;
 
     /**
-     * Resolve Pi binary path.
+     * Resolve agent binary path.
      * Configured absolute path wins; otherwise use PathResolver (fix-path +
      * which + login-shell + common dirs) so GUI-launched Obsidian finds it.
+     * Cache is invalidated when agentBackend changes.
      */
     private async resolvePiPath(): Promise<string> {
+        const backend = this.piConfig.agentBackend || 'pi';
         const configured = this.piConfig.piPath;
-        if (configured && configured !== 'pi') {
+        // If user configured an absolute/custom path (not a bare binary name), use it
+        if (configured && configured !== 'pi' && configured !== 'prime-agent') {
             return configured;
         }
-        if (this.resolvedPiPath) {
+        if (this.resolvedPiPath && this.resolvedForBackend === backend) {
             return this.resolvedPiPath;
         }
-        const found = await PathResolver.getInstance().findExecutable('pi');
-        this.resolvedPiPath = found || 'pi';
+        const binary = this.agentBinary;
+        const found = await PathResolver.getInstance().findExecutable(binary);
+        this.resolvedPiPath = found || binary;
+        this.resolvedForBackend = backend;
         return this.resolvedPiPath;
     }
 
@@ -274,7 +303,7 @@ export class PiAgentService {
     }
 
     /**
-     * Get or create the Pi subprocess
+     * Get or create the agent subprocess
      */
     private async ensureProcess(): Promise<void> {
         if (this.process && this.isReady && !this.isSessionStale()) {
@@ -288,20 +317,31 @@ export class PiAgentService {
 
         const piPath = await this.resolvePiPath();
         const sessionDir = this.resolveSessionDir();
-        const sessionId = this.resolveSessionId();
 
         // Ensure session directory exists
         if (!fs.existsSync(sessionDir)) {
             fs.mkdirSync(sessionDir, { recursive: true });
         }
 
+        // Prime-agent spawns a NEW empty session file on startup; capture the
+        // pre-spawn newest session so we can switch_session back to it below
+        // (switch to "latest file" would target the just-created empty one).
+        const preSpawnSessionFile = this.isPrime ? this.resolveLatestSessionFile() : null;
+
         const args = [
             '--mode', 'rpc',
             '--session-dir', sessionDir,
-            '--session-id', sessionId,
             '--provider', this.piConfig.provider,
             '--model', this.piConfig.model,
         ];
+
+        // pi resumes via CLI flag; prime-agent has no --session-id (its
+        // sessions are daemon-managed; reattach via switch_session RPC below).
+        if (!this.isPrime) {
+            const sessionId = this.resolveSessionId();
+            args.push('--session-id', sessionId);
+            this.sessionIdForSpawn = sessionId;
+        }
 
         // Add extension if configured
         const extPath = this.resolveExtensionPath();
@@ -309,7 +349,7 @@ export class PiAgentService {
             args.push('-e', extPath);
         }
 
-        logger.info('🚀', `Starting Pi RPC: ${piPath} ${args.join(' ')}`);
+        logger.info('🚀', `Starting ${this.isPrime ? 'Prime Agent' : 'Pi'} RPC: ${piPath} ${args.join(' ')}`);
 
         this.process = spawn(piPath, args, {
             stdio: ['pipe', 'pipe', 'pipe'],
@@ -352,7 +392,24 @@ export class PiAgentService {
         await this.waitForReady();
         // Adopt the spawned id as the active session so a later restart
         // reattaches to it (see resolveSessionId).
-        this.currentSessionId = sessionId;
+        if (!this.isPrime) {
+            this.currentSessionId = this.sessionIdForSpawn;
+        }
+        // Prime-agent: sessions are daemon-owned and resumed via the
+        // switch_session RPC command (its CLI has no --session-id; --resume
+        // only works while the daemon does NOT hold the session active).
+        // Verified 2026-08-11: switch_session restores full context.
+        if (this.isPrime && !this.skipSessionResume) {
+            if (preSpawnSessionFile) {
+                try {
+                    await this.sendCommand({ type: 'switch_session', sessionPath: preSpawnSessionFile }, 15000);
+                    logger.info('🔗', `Prime Agent resumed session: ${preSpawnSessionFile}`);
+                } catch (e) {
+                    logger.warn('⚠️', `Prime Agent switch_session failed: ${e}`);
+                }
+            }
+        }
+        this.skipSessionResume = false;
     }
 
     /**
@@ -409,7 +466,7 @@ export class PiAgentService {
                 const response = await this.sendCommand({ type: 'get_state' }, 2000);
                 if (response.success) {
                     this.isReady = true;
-                    logger.info('✅', 'Pi RPC ready');
+                    logger.info('✅', `${this.isPrime ? 'Prime Agent' : 'Pi'} RPC ready`);
                     return;
                 }
             } catch {
@@ -479,7 +536,7 @@ export class PiAgentService {
      */
     shutdown(): void {
         if (this.process) {
-            logger.info('🛑', 'Shutting down Pi RPC');
+            logger.info('🛑', `Shutting down ${this.isPrime ? 'Prime Agent' : 'Pi'} RPC`);
             this.process.kill('SIGTERM');
             this.cleanup();
         }
@@ -489,11 +546,17 @@ export class PiAgentService {
     }
 
     /**
-     * Resolve session directory path
+     * Resolve session directory path.
+     * Prime-agent defaults to ~/.prime/agent/sessions (its own daemon-managed
+     * location) rather than the vault-local .pi-sessions dir.
      */
     private resolveSessionDir(): string {
         if (this.piConfig.sessionDir) {
             return this.piConfig.sessionDir;
+        }
+        if (this.isPrime) {
+            const home = process.env.HOME || process.env.USERPROFILE || '';
+            return path.join(home, '.prime', 'agent', 'sessions');
         }
         // Default: <vault>/.pi-sessions
         const vaultPath = this.getVaultPath();
@@ -520,10 +583,17 @@ export class PiAgentService {
                 .sort()
                 .reverse();
             if (files.length > 0) {
-                // Filename format: <timestamp>_<sessionId>.jsonl
+                // Filename formats:
+                //   pi:          <timestamp>_<sessionId>.jsonl
+                //   prime-agent: <uuid>.jsonl
                 const match = files[0].match(/_([0-9a-f-]+)\.jsonl$/);
                 if (match) {
                     return match[1];
+                }
+                // Prime-agent: filename IS the session id (without .jsonl)
+                const primeMatch = files[0].match(/^([0-9a-f-]{36})\.jsonl$/);
+                if (primeMatch) {
+                    return primeMatch[1];
                 }
             }
         } catch {
@@ -534,16 +604,51 @@ export class PiAgentService {
     }
 
     /**
-     * Resolve extension path
+     * Resolve the newest session jsonl path in the session dir (prime-agent).
+     * Used by switch_session to reattach to the most recent conversation.
+     * Returns null when no session file exists yet (fresh install).
+     */
+    private resolveLatestSessionFile(): string | null {
+        const sessionDir = this.resolveSessionDir();
+        try {
+            const files = fs.readdirSync(sessionDir)
+                .filter(f => f.endsWith('.jsonl'))
+                .sort()
+                .reverse();
+            if (files.length > 0) {
+                return path.join(sessionDir, files[0]);
+            }
+        } catch {
+            // dir missing → no sessions yet
+        }
+        return null;
+    }
+
+    /**
+     * Resolve extension path.
+     * Both pi and prime-agent use the same extension API (prime-agent is a
+     * fork of pi), so the obsidian-vault extension works for both.
+     * Prime-agent looks in ~/.prime/agent/extensions by default.
      */
     private resolveExtensionPath(): string | null {
         if (this.piConfig.extensionsDir) {
             return this.piConfig.extensionsDir;
         }
-        // Default: ~/.pi/agent/extensions/obsidian-vault/index.ts
         const home = process.env.HOME || process.env.USERPROFILE || '';
-        const extPath = path.join(home, '.pi', 'agent', 'extensions', 'obsidian-vault', 'index.ts');
-        return fs.existsSync(extPath) ? extPath : null;
+        // Try backend-specific dir first, fall back to pi's shared location
+        // (the obsidian-vault extension is backend-agnostic).
+        const candidates = this.isPrime
+            ? [
+                path.join(home, '.prime', 'agent', 'extensions', 'obsidian-vault', 'index.ts'),
+                path.join(home, '.pi', 'agent', 'extensions', 'obsidian-vault', 'index.ts'),
+            ]
+            : [
+                path.join(home, '.pi', 'agent', 'extensions', 'obsidian-vault', 'index.ts'),
+            ];
+        for (const p of candidates) {
+            if (fs.existsSync(p)) return p;
+        }
+        return null;
     }
 
     /**
@@ -704,12 +809,20 @@ export class PiAgentService {
                 // One low-level agent run finished — accumulate the final
                 // text snapshot (may be followed by queued continuations).
                 this.runFinalText = this.extractRunText(event);
+                // Prime-agent has no agent_settled; agent_end IS the final event.
+                if (this.settleOnAgentEnd) {
+                    this.settleRun();
+                    if (this.currentSettledCallback) {
+                        this.currentSettledCallback();
+                        this.currentSettledCallback = undefined;
+                    }
+                }
                 break;
 
             case 'agent_settled':
-                // Agent fully settled: no retry, compaction, or queued
-                // continuation remains. Every in-flight request of the run
-                // resolves together with the run's final text.
+                // Pi only: agent fully settled (no retry, compaction, or queued
+                // continuation remains). Every in-flight request resolves with
+                // the run's final text.
                 this.settleRun();
                 if (this.currentSettledCallback) {
                     this.currentSettledCallback();
@@ -718,12 +831,24 @@ export class PiAgentService {
                 break;
 
             case 'queue_update':
+                // Pi format: { steering: string[], followUp: string[] }
                 this.queueState = {
                     steering: Array.isArray(event.steering) ? event.steering : [],
                     followUp: Array.isArray(event.followUp) ? event.followUp : [],
                 };
                 this.onQueueChange?.(this.queueState);
                 break;
+
+            case 'session_action_update': {
+                // Prime-agent format: { actions: { steering: string[], followUps: string[], ... } }
+                const actions = event.actions || {};
+                this.queueState = {
+                    steering: Array.isArray(actions.steering) ? actions.steering : [],
+                    followUp: Array.isArray(actions.followUps) ? actions.followUps : [],
+                };
+                this.onQueueChange?.(this.queueState);
+                break;
+            }
 
             case 'error':
                 logger.error('❌', `Pi error: ${JSON.stringify(event)}`);
@@ -1020,7 +1145,7 @@ export class PiAgentService {
                 // itself has already rebound to the new session, so the next
                 // spawn's --session-id (old id) just reopens an empty session.
                 this.currentSessionId = null;
-                logger.info('🧹', 'Pi session reset via RPC');
+                logger.info('🧹', `${this.isPrime ? 'Prime Agent' : 'Pi'} session reset via RPC`);
                 this.accumulatedText = '';
                 return;
             } catch (e) {
@@ -1030,10 +1155,15 @@ export class PiAgentService {
         }
         // No live process: spawn fresh with an id that is NOT the latest jsonl.
         // crypto.randomUUID is available in Obsidian's node integration.
+        // Prime-agent has no --session-id; the skip flag prevents
+        // ensureProcess from switch_session-ing back into the old session.
         this.currentSessionId =
             'obsidian-' + (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+        if (this.isPrime) {
+            this.skipSessionResume = true;
+        }
         await this.ensureProcess();
         this.accumulatedText = '';
-        logger.info('🧹', 'Pi session reset via fresh spawn');
+        logger.info('🧹', `${this.isPrime ? 'Prime Agent' : 'Pi'} session reset via fresh spawn`);
     }
 }

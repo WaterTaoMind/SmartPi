@@ -1,5 +1,6 @@
 import { App, PluginSettingTab, Setting } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
+import { AgentBackend } from '../core/types';
 
 /**
  * SmartPi settings — Pi-related only.
@@ -18,7 +19,7 @@ export class LLMSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName('Enable SmartPi')
-            .setDesc('Run the Pi coding agent as an RPC subprocess (requires the pi CLI).')
+            .setDesc('Run the coding agent as an RPC subprocess.')
             .addToggle(toggle => toggle
                 .setValue(cfg.enabled)
                 .onChange(async (value) => {
@@ -27,19 +28,35 @@ export class LLMSettingTab extends PluginSettingTab {
                 }));
 
         new Setting(containerEl)
-            .setName('Pi Binary Path')
-            .setDesc('Path to the pi executable. Leave "pi" to auto-resolve common locations / PATH.')
+            .setName('Agent Backend')
+            .setDesc('Which agent CLI to spawn. "Pi" is the stable default. "Prime Agent" (experimental) adds RLM context-as-variable, recursive sub-agents, and self-improving harness.')
+            .addDropdown(dropdown => dropdown
+                .addOption('pi', 'Pi Agent')
+                .addOption('prime', 'Prime Agent (experimental)')
+                .setValue(cfg.agentBackend || 'pi')
+                .onChange(async (value) => {
+                    cfg.agentBackend = value as AgentBackend;
+                    await this.plugin.saveSettings();
+                    this.display(); // re-render to update descriptions
+                }));
+
+        const isPrime = (cfg.agentBackend || 'pi') === 'prime';
+        const binName = isPrime ? 'prime-agent' : 'pi';
+
+        new Setting(containerEl)
+            .setName('Agent Binary Path')
+            .setDesc(`Path to the ${binName} executable. Leave "${binName}" to auto-resolve common locations / PATH.`)
             .addText(text => text
-                .setPlaceholder('pi')
+                .setPlaceholder(binName)
                 .setValue(cfg.piPath)
                 .onChange(async (value) => {
-                    cfg.piPath = value.trim() || 'pi';
+                    cfg.piPath = value.trim() || binName;
                     await this.plugin.saveSettings();
                 }));
 
         new Setting(containerEl)
             .setName('Provider')
-            .setDesc('LLM provider for Pi (e.g., omniroute).')
+            .setDesc('LLM provider (e.g., omniroute).')
             .addText(text => text
                 .setPlaceholder('omniroute')
                 .setValue(cfg.provider)
@@ -52,9 +69,9 @@ export class LLMSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName('Model')
-            .setDesc('Model ID for Pi (provider-specific format).')
+            .setDesc('Model ID (provider-specific format).')
             .addText(text => text
-                .setPlaceholder('baseten/deepseek-ai/DeepSeek-V4-Flash-0731')
+                .setPlaceholder('oc/deepseek-v4-flash-free')
                 .setValue(cfg.model)
                 .onChange(async (value) => {
                     if (value.trim().length > 0) {
@@ -65,9 +82,11 @@ export class LLMSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName('Session Directory')
-            .setDesc('Where Pi stores session JSONL files. Empty = <vault>/.pi-sessions')
+            .setDesc(isPrime
+                ? 'Where Prime Agent stores session JSONL files. Empty = ~/.prime/agent/sessions'
+                : 'Where Pi stores session JSONL files. Empty = <vault>/.pi-sessions')
             .addText(text => text
-                .setPlaceholder('<vault>/.pi-sessions')
+                .setPlaceholder(isPrime ? '~/.prime/agent/sessions' : '<vault>/.pi-sessions')
                 .setValue(cfg.sessionDir)
                 .onChange(async (value) => {
                     cfg.sessionDir = value.trim();
@@ -76,7 +95,7 @@ export class LLMSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName('Attach Current Note')
-            .setDesc('Explicitly include the open note (and selection) as Pi context. Off = no implicit note injection.')
+            .setDesc('Explicitly include the open note (and selection) as agent context. Off = no implicit note injection.')
             .addToggle(toggle => toggle
                 .setValue(cfg.attachCurrentNote)
                 .onChange(async (value) => {
@@ -93,9 +112,11 @@ export class LLMSettingTab extends PluginSettingTab {
             font-size: 12px;
             color: var(--text-muted);
         `;
-        info.innerHTML = `
-            <strong>🥧 SmartPi</strong> runs the Pi coding agent (RPC) with vault tools.<br>
-            System instructions come from your vault's <code>AGENTS.md</code> / <code>CLAUDE.md</code>, loaded natively by Pi.
-        `;
+        info.innerHTML = isPrime
+            ? `<strong>⚡ Prime Agent</strong> (experimental) — self-improving RLM harness built on pi.<br>
+               Context-as-variable, recursive sub-agents, /refine self-improvement.<br>
+               Sessions in <code>~/.prime/agent/sessions</code>.`
+            : `<strong>🥧 SmartPi</strong> runs the Pi coding agent (RPC) with vault tools.<br>
+               System instructions come from your vault's <code>AGENTS.md</code> / <code>CLAUDE.md</code>, loaded natively by Pi.`;
     }
 }
