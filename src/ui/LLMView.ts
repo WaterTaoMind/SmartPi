@@ -185,13 +185,22 @@ export class LLMView extends ItemView {
             .trim();
     }
 
-    /** Most recent *.jsonl in <vault>/.pi-sessions, or null. */
+    /** Most recent *.jsonl in the current backend's session dir, or null. */
     private latestSessionFile(): string | null {
         try {
-            const adapter: any = this.app.vault.adapter;
-            const vaultPath: string = adapter?.basePath;
-            if (!vaultPath) return null;
-            const dir = path.join(vaultPath, '.pi-sessions');
+            const cfg = this.plugin.settings.piModeConfig;
+            let dir = cfg.sessionDir;
+            if (!dir) {
+                const isPrime = (cfg.agentBackend || 'pi') === 'prime';
+                if (isPrime) {
+                    dir = path.join(process.env.HOME || process.env.USERPROFILE || '', '.prime', 'agent', 'sessions');
+                } else {
+                    const adapter: any = this.app.vault.adapter;
+                    const vaultPath: string = adapter?.basePath;
+                    if (!vaultPath) return null;
+                    dir = path.join(vaultPath, '.pi-sessions');
+                }
+            }
             const latest = fs.readdirSync(dir)
                 .filter(f => f.endsWith('.jsonl'))
                 .sort()

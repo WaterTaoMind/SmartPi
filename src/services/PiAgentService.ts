@@ -341,6 +341,26 @@ export class PiAgentService {
             const sessionId = this.resolveSessionId();
             args.push('--session-id', sessionId);
             this.sessionIdForSpawn = sessionId;
+        } else {
+            // Prime-agent stops after every assistant turn by default (the
+            // run ends with end_turn). --autonomous keeps injecting internal
+            // follow-up continuations until limits are reached, matching
+            // pi's "finish the whole task" behavior.
+            // NOTE: limits MUST be passed explicitly — their defaults are
+            // not applied in RPC mode (verified 2026-08-12: without them the
+            // agent continues forever, repeating "task already done").
+            // After the task is done the agent still stalls a few "already
+            // done" rounds (~10-30s each), so keep the leash short: 2
+            // continuations ≈ 1-3 follow-up passes, and the free-model
+            // occasionally returns an empty reply on idle turns (verified
+            // 2026-08-12: run stalls without agent_end) — shorter leash
+            // means fewer idle turns to hit that bug.
+            args.push(
+                '--autonomous',
+                '--autonomous-max-continuations', '2',
+                '--autonomous-max-turns', '6',
+                '--autonomous-timeout-ms', '120000',
+            );
         }
 
         // Add extension if configured
@@ -458,7 +478,9 @@ export class PiAgentService {
      * Wait for Pi RPC to be ready
      */
     private async waitForReady(): Promise<void> {
-        const maxWait = 10000; // 10s
+        // Prime-agent daemon cold start (after machine reboot / daemon crash)
+        // can take minutes to rehydrate; pi starts in seconds.
+        const maxWait = this.isPrime ? 300000 : 10000;
         const start = Date.now();
 
         while (Date.now() - start < maxWait) {
