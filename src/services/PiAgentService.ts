@@ -827,6 +827,15 @@ export class PiAgentService {
                 }
                 break;
 
+            case 'agent_start':
+                // Prime-agent autonomous continuations start new internal runs
+                // without a client prompt. Mark busy so the UI routes new
+                // messages via steer/follow-up instead of a prompt that the
+                // agent refuses ("Agent is already processing"). Harmless for
+                // pi: its runs are prompt-driven and busy is already set.
+                this.busy = true;
+                break;
+
             case 'agent_end':
                 // One low-level agent run finished — accumulate the final
                 // text snapshot (may be followed by queued continuations).
