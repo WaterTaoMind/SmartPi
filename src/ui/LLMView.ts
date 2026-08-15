@@ -316,8 +316,14 @@ export class LLMView extends ItemView {
                 },
                 onDialogRequest: async (req) => this.handleDialogRequest(req),
                 onNotify: (req) => this.handleNotify(req),
-                // Settled completion notification is driven by the obsidian-vault
-                // extension (agent_settled -> ctx.ui.notify), not hardcoded here.
+                // Settled completion notification: pi is driven by the
+                // obsidian-vault extension (agent_settled -> ctx.ui.notify).
+                // Prime-agent has no agent_settled (agent_end is per-internal-
+                // run), so the plugin notifies at its own deferred settle point
+                // — the single moment the whole run is truly done.
+                onSettled: (this.plugin.settings.piModeConfig.agentBackend || 'pi') === 'prime'
+                    ? () => this.showOsNotification('SmartPi', 'Agent finished — ready for review')
+                    : undefined,
             };
 
             const response = await this.llmService.sendRequest(request);

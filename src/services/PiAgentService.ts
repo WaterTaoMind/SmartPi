@@ -25,6 +25,33 @@ interface PiRPCResponse {
 }
 
 /**
+ * Prime-agent: how long after the last agent_end the plugin waits before
+ * declaring the request done (in case a retry/continuation run is about to
+ * start). Observed follow-up signals (auto_retry_start, agent_start of a
+ * queued action, compaction_start) arrive within ~100ms of agent_end, so 2s
+ * is a wide margin without making the UI feel stuck.
+ */
+const PRIME_SETTLE_GRACE_MS = 2000;
+
+/**
+ * Prime-agent: events that mean "another internal run is coming" and thus
+ * cancel a pending settle. Deliberately EXCLUDES extension_ui_request,
+ * session_action_update, auto_retry_end and turn_end: those can arrive right
+ * after the true final agent_end (queue cleanup, extension hooks) and
+ * cancelling on them would hang the settle forever.
+ */
+const PRIME_SETTLE_CANCEL_EVENTS = new Set([
+    'agent_start',
+    'auto_retry_start',
+    'turn_start',
+    'message_start',
+    'message_end',
+    'message_update',
+    'tool_execution_start',
+    'compaction_start',
+]);
+
+/**
  * PiAgentService - Drives a Pi coding agent subprocess via RPC mode.
  *
  * Design decisions:
@@ -43,6 +70,10 @@ interface PiRPCResponse {
  *   plan at the next safe boundary; followUp drains when the agent
  *   would otherwise stop). A single 'agent_settled' fires when the run
  *   is truly done -> all in-flight sendRequests settle together.
+ *   Prime-agent has NO agent_settled: 'agent_end' is per-internal-run
+ *   (auto-retries, compaction continuations and queued actions each
+ *   start a new agent_start/agent_end pair), so the run settles via a
+ *   deferred grace timer that any new-run activity cancels.
  * - 'abort' cancels the current run; queued messages then execute in a
  *   follow-up run (they are NOT dropped), and settled still fires.
  */
@@ -101,6 +132,15 @@ export class PiAgentService {
     private pendingRequests: Array<{ resolve: (v: LLMResponse) => void; reject: (e: Error) => void }> = [];
     private queueState: QueueState = { steering: [], followUp: [] };
     private onQueueChange?: (state: QueueState) => void;
+
+    // --- Prime deferred settle: agent_end marks ONE internal run (retry /
+    // continuation / queued-action runs each emit their own agent_end), so the
+    // request settles only after the stream goes quiet. Any new-run activity
+    // (see PRIME_SETTLE_CANCEL_EVENTS) cancels the pending settle; the next
+    // agent_end re-arms it. Terminal provider errors surface at settle time.
+    private primeSettleTimer: ReturnType<typeof setTimeout> | null = null;
+    private primeLastRunText = '';
+    private primeLastRunError: string | null = null;
 
     constructor(settings: LLMPluginSettings, private app?: App) {
         this.settings = settings;
@@ -513,6 +553,9 @@ export class PiAgentService {
      */
     private handleProcessDeath(error: Error): void {
         this.isReady = false;
+        this.cancelPrimeSettle();
+        this.primeLastRunText = '';
+        this.primeLastRunError = null;
 
         // Reject all pending responses
         for (const [id, pending] of this.pendingResponses) {
@@ -807,6 +850,13 @@ export class PiAgentService {
      * Handle Pi events
      */
     private handleEvent(event: PiRPCEvent): void {
+        // Prime-agent: a pending "end of run" settle is invalidated by any
+        // event that signals another internal run is coming (retry, queued
+        // action dispatch, compaction continuation). agent_end will re-arm it.
+        if (this.isPrime && this.primeSettleTimer && PRIME_SETTLE_CANCEL_EVENTS.has(event.type)) {
+            this.cancelPrimeSettle();
+        }
+
         switch (event.type) {
             case 'message_update':
                 this.handleMessageUpdate(event);
@@ -836,19 +886,33 @@ export class PiAgentService {
                 this.busy = true;
                 break;
 
-            case 'agent_end':
+            case 'agent_end': {
                 // One low-level agent run finished — accumulate the final
                 // text snapshot (may be followed by queued continuations).
-                this.runFinalText = this.extractRunText(event);
-                // Prime-agent has no agent_settled; agent_end IS the final event.
+                const { text, error } = this.extractRunInfo(event);
+                this.runFinalText = text;
                 if (this.settleOnAgentEnd) {
-                    this.settleRun();
-                    if (this.currentSettledCallback) {
-                        this.currentSettledCallback();
-                        this.currentSettledCallback = undefined;
-                    }
+                    // Prime-agent: agent_end is per-internal-run, NOT the end
+                    // of the request. Retry chains, compaction continuations
+                    // and queued-action dispatches each start another
+                    // agent_start/agent_end pair with fresh streamed output.
+                    // Settling here finalized the UI while the agent kept
+                    // replying (the reported bug). Defer: arm the settle
+                    // timer; activity events cancel it, the next agent_end
+                    // re-arms it, and only quiet settles the run. Provider
+                    // errors are judged terminal at settle time too — a 429
+                    // turn followed by auto_retry_start must not fail early.
+                    this.primeLastRunText = text;
+                    this.primeLastRunError = error;
+                    this.armPrimeSettle();
+                } else if (error && !text) {
+                    // Pi: no deferred settle — surface provider errors
+                    // immediately (a settled event never follows an errored
+                    // run).
+                    this.failRunFromError(error);
                 }
                 break;
+            }
 
             case 'agent_settled':
                 // Pi only: agent fully settled (no retry, compaction, or queued
@@ -883,6 +947,9 @@ export class PiAgentService {
 
             case 'error':
                 logger.error('❌', `Pi error: ${JSON.stringify(event)}`);
+                // A run-level error is terminal: any deferred prime settle
+                // must not fire afterwards and resolve nothing.
+                this.cancelPrimeSettle();
                 this.failRun(new Error(event.errorMessage || 'Pi error'));
                 break;
 
@@ -979,9 +1046,11 @@ export class PiAgentService {
     /**
      * Extract assistant text (+ provider run errors) from an agent_end event.
      * Falls back to accumulated stream text when messages carry no text
-     * blocks (text may stream via message_update only).
+     * blocks (text may stream via message_update only). Pure: does not
+     * resolve/reject anything — callers decide when the error is terminal
+     * (prime defers to settle time; a retryable 429 must not fail early).
      */
-    private extractRunText(event: PiRPCEvent): string {
+    private extractRunInfo(event: PiRPCEvent): { text: string; error: string | null } {
         const messages = event.messages || [];
         let finalText = '';
         let runError: string | null = null;
@@ -1003,20 +1072,58 @@ export class PiAgentService {
             finalText = this.accumulatedText;
         }
 
-        // Fail loudly when the run produced nothing but a provider error —
-        // an empty assistant reply is a silent failure (surface the cause instead)
-        if (!finalText && runError) {
-            logger.error('❌', `Pi agent run failed: ${runError.substring(0, 200)}`);
-            // Session-full errors (OpenCode 800-message cap) get an actionable
-            // hint so the user knows the 🧹 button is the way out, not a retry.
-            const isSessionFull = /chat_history_too_large|message_limit|payload_too_large/i.test(runError);
-            const hint = isSessionFull
-                ? ' — 会话已达消息上限，点输入框左侧的 🧹 按钮开启新会话即可继续（旧记录保留）。'
-                : '';
-            this.failRun(new Error(`Pi agent run failed: ${runError}${hint}`));
-            return '';
+        return { text: finalText, error: runError };
+    }
+
+    /**
+     * Fail the run loudly on a provider error that produced no text — an
+     * empty assistant reply is a silent failure (surface the cause instead).
+     */
+    private failRunFromError(runError: string): void {
+        logger.error('❌', `Pi agent run failed: ${runError.substring(0, 200)}`);
+        // Session-full errors (OpenCode 800-message cap) get an actionable
+        // hint so the user knows the 🧹 button is the way out, not a retry.
+        const isSessionFull = /chat_history_too_large|message_limit|payload_too_large/i.test(runError);
+        const hint = isSessionFull
+            ? ' — 会话已达消息上限，点输入框左侧的 🧹 按钮开启新会话即可继续（旧记录保留）。'
+            : '';
+        this.failRun(new Error(`Pi agent run failed: ${runError}${hint}`));
+    }
+
+    /**
+     * Prime-agent: arm the deferred settle timer. The request is declared
+     * done only after PRIME_SETTLE_GRACE_MS of quiet following the last
+     * agent_end (activity events cancel via PRIME_SETTLE_CANCEL_EVENTS).
+     * A run whose last turn was an empty provider error fails at settle
+     * time instead — by then retries have had their chance.
+     */
+    private armPrimeSettle(): void {
+        this.cancelPrimeSettle();
+        this.primeSettleTimer = setTimeout(() => {
+            this.primeSettleTimer = null;
+            if (this.primeLastRunError && !this.primeLastRunText) {
+                this.failRunFromError(this.primeLastRunError);
+                // Terminal for prime: no settled event will follow, so the
+                // run is over even though failRun leaves busy untouched.
+                this.busy = false;
+                this.runFinalText = '';
+                this.primeLastRunText = '';
+                this.primeLastRunError = null;
+            } else {
+                this.settleRun();
+                if (this.currentSettledCallback) {
+                    this.currentSettledCallback();
+                    this.currentSettledCallback = undefined;
+                }
+            }
+        }, PRIME_SETTLE_GRACE_MS);
+    }
+
+    private cancelPrimeSettle(): void {
+        if (this.primeSettleTimer) {
+            clearTimeout(this.primeSettleTimer);
+            this.primeSettleTimer = null;
         }
-        return finalText;
     }
 
     /**
@@ -1024,11 +1131,14 @@ export class PiAgentService {
      * run's final text (Pi delivers all queued messages within one run).
      */
     private settleRun(): void {
+        this.cancelPrimeSettle();
         const text = this.runFinalText || this.accumulatedText || '';
         const reqs = this.pendingRequests.splice(0);
         this.busy = false;
         this.runFinalText = '';
         this.accumulatedText = '';
+        this.primeLastRunText = '';
+        this.primeLastRunError = null;
         for (const r of reqs) {
             r.resolve({ result: text });
         }
@@ -1052,6 +1162,9 @@ export class PiAgentService {
      */
     abortRun(): void {
         if (!this.busy) return;
+        // A prime settle pending on a run we just aborted must not fire later
+        // and settle the follow-up run (queued messages survive the abort).
+        this.cancelPrimeSettle();
         this.sendCommand({ type: 'abort' }).catch(() => {});
         this.failRun(new DOMException('Request cancelled', 'AbortError'));
     }
