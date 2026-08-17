@@ -46,6 +46,14 @@ export class LLMPlugin extends Plugin {
             name: '打开对话…',
             callback: () => this.openConversationPicker(),
         });
+        // Command bridge (get_commands RPC): every extension command, prompt
+        // template and skill command the agent exposes becomes reachable from
+        // the Obsidian palette - zero per-command registration.
+        this.addCommand({
+            id: 'run-agent-command',
+            name: '运行 agent 命令…',
+            callback: () => this.openCommandPicker(),
+        });
         this.addCommand({
             id: 'new-session',
             name: 'SmartPi: New session (clear conversation context)',
@@ -121,6 +129,18 @@ export class LLMPlugin extends Plugin {
         }
         if (view instanceof LLMView) {
             view.openConversationPicker();
+        }
+    }
+
+    /** Open the agent-command picker (same reveal-not-recreate pattern). */
+    private async openCommandPicker() {
+        let view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+        if (!(view instanceof LLMView)) {
+            await this.activateView();
+            view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+        }
+        if (view instanceof LLMView) {
+            await view.openCommandPicker();
         }
     }
 

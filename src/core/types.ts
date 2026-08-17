@@ -133,6 +133,20 @@ export interface LLMRequest {
     onSettled?: () => void;
 }
 
+/**
+ * A command exposed by the agent over get_commands RPC (pi's RpcSlashCommand):
+ * extension-registered commands, prompt templates and skill commands alike.
+ * Invocable by sending "/<name> <args>" as a normal prompt - pi dispatches
+ * extension commands itself and expands templates/skills into a run.
+ */
+export interface AgentCommand {
+    /** Command name WITHOUT the leading slash. */
+    name: string;
+    description?: string;
+    /** What kind of command this is. */
+    source: 'extension' | 'prompt' | 'skill';
+}
+
 /** Mirror of Pi's pending steer/follow-up queues (driven by queue_update events). */
 export interface QueueState {
     steering: string[];

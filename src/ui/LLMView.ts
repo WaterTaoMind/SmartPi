@@ -6,6 +6,7 @@ import { ChatHistory } from './components/ChatHistory';
 import { InputArea } from './components/InputArea';
 import { ConversationPanel, RenameConversationModal, DeleteConversationModal } from './ConversationPanel';
 import { ConversationPickerModal } from './ConversationPickerModal';
+import { CommandPickerModal } from './CommandPickerModal';
 import { SessionIndex } from '../sessions/SessionIndex';
 import * as fs from 'fs';
 
@@ -290,6 +291,25 @@ public openConversationPicker(): void {
         return;
     }
     new ConversationPickerModal(this.app, entries, (entry) => this.openConversation(entry)).open();
+}
+
+/**
+ * Command entry: fuzzy picker over the agent's own commands (get_commands
+ * RPC - extension commands, prompt templates, skill commands). Choosing
+ * one pre-fills "/<name> " in the input so the user can add arguments (or
+ * just hit Enter): pi dispatches slash prompts itself, so no extra
+ * protocol is needed on our side.
+ */
+public async openCommandPicker(): Promise<void> {
+    const commands = await this.llmService.getAgentCommands();
+    if (commands.length === 0) {
+        new Notice('Agent 命令不可用（agent 未启动或无已注册命令）');
+        return;
+    }
+    new CommandPickerModal(this.app, commands, (cmd) => {
+        this.inputArea.setPromptValue(`/${cmd.name} `);
+        this.inputArea.focus();
+    }).open();
 }
 
 /**

@@ -2200,3 +2200,26 @@ body {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* Agent command picker (get_commands bridge): one-line command + muted
+   description, matching the conversation picker's density */
+.llm-command-picker-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 0;
+}
+
+.llm-command-picker-name {
+  font-size: var(--font-ui-medium);
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+}
+
+.llm-command-picker-desc {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}

@@ -1,5 +1,5 @@
 import { App } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, QueueState } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, QueueState, AgentCommand } from '../core/types';
 import { PiAgentService } from './PiAgentService';
 
 /**
@@ -49,6 +49,15 @@ export class LLMService {
     /** Subscribe to extension editor pre-fill requests (set_editor_text). */
     setEditorTextHandler(cb: (text: string) => void): void {
         this.piAgentService.setEditorTextHandler(cb);
+    }
+
+    /**
+     * Commands the agent exposes (extension commands, prompt templates,
+     * skill commands) via get_commands RPC. Empty when the agent is
+     * unavailable.
+     */
+    async getAgentCommands(): Promise<AgentCommand[]> {
+        return this.piAgentService.getAgentCommands();
     }
 
     /** Cancel the in-flight run (queued messages survive and execute after). */

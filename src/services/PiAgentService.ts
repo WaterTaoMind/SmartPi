@@ -1,7 +1,7 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as readline from 'readline';
 import { App, MarkdownView } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState, AgentCommand } from '../core/types';
 import { logger } from '../utils/smartLogger';
 import { PathResolver } from '../utils/pathUtils';
 import { SessionIndex } from '../sessions/SessionIndex';
@@ -149,10 +149,21 @@ export class PiAgentService {
 
     // --- Extension UI bridge (view-level, survives runs & respawns):
     // widgets/status are persistent UI state owned by extensions, not
-    // per-run callbacks — the queue-handler pattern, not the stream callbacks.
+    // per-run callbacks - the queue-handler pattern, not the stream callbacks.
     private onWidgetUpdate?: (key: string, lines: string[] | null, placement?: string) => void;
     private onStatusUpdate?: (key: string, text: string | null) => void;
     private onEditorText?: (text: string) => void;
+
+    // --- No-run watchdog: a prompt that pi dispatches as a pure UI command
+    // (e.g. "/subagents-watchdog") executes the extension handler WITHOUT
+    // starting an agent run - no agent_start ever follows, so the request
+    // would hang forever waiting for a settle that cannot come (verified
+    // against real pi 0.84.2 RPC). The prompt response arriving is not
+    // enough either (it precedes the run). We wait this long for
+    // agent_start (or any streamed output); a command whose output goes to
+    // setWidget/setStatus then resolves immediately with empty text.
+    private noRunWatchdog: ReturnType<typeof setTimeout> | null = null;
+    private static NO_RUN_GRACE_MS = 3000;
 
     // --- Prime deferred settle: agent_end marks ONE internal run (retry /
     // continuation / queued-action runs each emit their own agent_end), so the
@@ -705,6 +716,7 @@ export class PiAgentService {
     private handleProcessDeath(error: Error): void {
         this.isReady = false;
         this.cancelPrimeSettle();
+        this.cancelNoRunWatchdog();
         this.primeLastRunText = '';
         this.primeLastRunError = null;
 
@@ -743,6 +755,7 @@ export class PiAgentService {
             this.rl.close();
             this.rl = null;
         }
+        this.cancelNoRunWatchdog();
         this.process = null;
         this.isReady = false;
     }
@@ -1027,6 +1040,10 @@ export class PiAgentService {
                 // agent refuses ("Agent is already processing"). Harmless for
                 // pi: its runs are prompt-driven and busy is already set.
                 this.busy = true;
+                // A real run started: the no-run watchdog's question ("will
+                // this prompt ever start a run?") is answered yes - the
+                // request settles normally at agent_settled / deferred settle.
+                this.cancelNoRunWatchdog();
                 break;
 
             case 'agent_end': {
@@ -1159,6 +1176,9 @@ export class PiAgentService {
         if (!msgEvent) return;
 
         if (msgEvent.type === 'text_delta' && msgEvent.delta) {
+            // Streamed output is run activity too - keep the watchdog from
+            // firing while text flows (belt & suspenders next to agent_start).
+            this.cancelNoRunWatchdog();
             this.accumulatedText += msgEvent.delta;
             if (this.currentStreamCallback) {
                 this.currentStreamCallback(msgEvent.delta);
@@ -1297,11 +1317,43 @@ export class PiAgentService {
     }
 
     /**
+     * Arm the no-run watchdog for a prompt: if no agent_start (and no
+     * streamed text) arrives within the grace window, the prompt was
+     * dispatched as a pure UI command whose handler completed without a
+     * run - its output went to setWidget/setStatus/notify (already
+     * rendered by the view-level handlers), so the request resolves with
+     * empty text instead of hanging until a settle that never comes.
+     */
+    private armNoRunWatchdog(): void {
+        this.cancelNoRunWatchdog();
+        this.noRunWatchdog = setTimeout(() => {
+            this.noRunWatchdog = null;
+            if (!this.busy || !this.pendingRequests.length) return;
+            // Only fire for the run-starter request: a queued steer/followUp
+            // rides on the original run and must not resolve early.
+            logger.info('ℹ️', 'Prompt handled without an agent run (extension command) - settling immediately');
+            this.settleRun();
+            if (this.currentSettledCallback) {
+                this.currentSettledCallback();
+                this.currentSettledCallback = undefined;
+            }
+        }, PiAgentService.NO_RUN_GRACE_MS);
+    }
+
+    private cancelNoRunWatchdog(): void {
+        if (this.noRunWatchdog) {
+            clearTimeout(this.noRunWatchdog);
+            this.noRunWatchdog = null;
+        }
+    }
+
+    /**
      * Settle the whole run: resolve every in-flight sendRequest with the
      * run's final text (Pi delivers all queued messages within one run).
      */
     private settleRun(): void {
         this.cancelPrimeSettle();
+        this.cancelNoRunWatchdog();
         const text = this.runFinalText || this.accumulatedText || '';
         const reqs = this.pendingRequests.splice(0);
         this.busy = false;
@@ -1324,6 +1376,7 @@ export class PiAgentService {
      * clears it explicitly.
      */
     private failRun(error: Error): void {
+        this.cancelNoRunWatchdog();
         const reqs = this.pendingRequests.splice(0);
         for (const r of reqs) r.reject(error);
     }
@@ -1380,6 +1433,32 @@ export class PiAgentService {
     }
 
     /**
+     * Commands the agent exposes right now (extension commands, prompt
+     * templates, skill commands) - pi's get_commands RPC. Spawns the agent
+     * if no live process exists (same lazy-spawn contract as sendRequest).
+     * Returned empty when the RPC is unavailable (fresh commands load on
+     * the next call - the agent is spawned per request anyway).
+     */
+    async getAgentCommands(): Promise<AgentCommand[]> {
+        try {
+            await this.ensureProcess();
+            const response = await this.sendCommand({ type: 'get_commands' }, 10000);
+            const commands = response.data?.commands;
+            if (!Array.isArray(commands)) return [];
+            return commands
+                .filter((c: any) => c && typeof c.name === 'string' && c.name.length > 0)
+                .map((c: any) => ({
+                    name: c.name,
+                    description: typeof c.description === 'string' ? c.description : undefined,
+                    source: c.source === 'prompt' || c.source === 'skill' ? c.source : 'extension',
+                }));
+        } catch (e) {
+            logger.warn('⚠️', `get_commands failed: ${e}`);
+            return [];
+        }
+    }
+
+    /**
      * Send a request to Pi mode.
      *
      * Delivery:
@@ -1430,6 +1509,11 @@ export class PiAgentService {
         if (reqType === 'prompt' && request.streamingBehavior) {
             cmd.streamingBehavior = request.streamingBehavior;
         }
+        // A prompt that pi dispatches as a pure UI extension command never
+        // starts a run - arm the watchdog so it resolves instead of hanging.
+        if (reqType === 'prompt') {
+            this.armNoRunWatchdog();
+        }
 
         return new Promise<LLMResponse>((resolve, reject) => {
             const entry = { resolve, reject };
@@ -1438,10 +1522,13 @@ export class PiAgentService {
                 .then((response) => {
                     if (!response.success) {
                         // Command refused (busy prompt without behavior, or
-                        // preflight rejection) — this request never ran.
+                        // preflight rejection) - this request never ran.
                         const idx = this.pendingRequests.indexOf(entry);
                         if (idx >= 0) this.pendingRequests.splice(idx, 1);
-                        if (!wasBusy && this.pendingRequests.length === 0) this.busy = false;
+                        if (!wasBusy && this.pendingRequests.length === 0) {
+                            this.busy = false;
+                            this.cancelNoRunWatchdog();
+                        }
                         reject(new Error(response.error || `${reqType} command failed`));
                     }
                     // success: run is live; resolution happens at agent_settled
@@ -1449,7 +1536,10 @@ export class PiAgentService {
                 .catch((e) => {
                     const idx = this.pendingRequests.indexOf(entry);
                     if (idx >= 0) this.pendingRequests.splice(idx, 1);
-                    if (!wasBusy && this.pendingRequests.length === 0) this.busy = false;
+                    if (!wasBusy && this.pendingRequests.length === 0) {
+                        this.busy = false;
+                        this.cancelNoRunWatchdog();
+                    }
                     reject(e);
                 });
         });
