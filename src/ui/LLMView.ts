@@ -1,11 +1,13 @@
 import { ItemView, WorkspaceLeaf, Notice, MarkdownView, Modal, Setting, App } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
-import { ChatMessage, LLMRequest, RequestState, QueueState } from '../core/types';
+import { AgentBackend, LLMRequest, RequestState, QueueState, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
 import { InputArea } from './components/InputArea';
+import { ConversationPanel, RenameConversationModal, DeleteConversationModal } from './ConversationPanel';
+import { ConversationPickerModal } from './ConversationPickerModal';
+import { SessionIndex } from '../sessions/SessionIndex';
 import * as fs from 'fs';
-import * as path from 'path';
 
 /**
  * SmartPi chat surface — Pi-only.
@@ -16,12 +18,18 @@ import * as path from 'path';
  *   enabled — Enter sends a steer (correction), Alt+Enter a follow-up.
  * - tool trace, dialogs and notify all render into the active run card.
  * - the run card finalizes at the single 'agent_settled' point.
+ *
+ * Conversations: the panel shows every session jsonl of the active backend
+ * as a "对话" (auto-titled by first user message). Switching rebinds the
+ * agent via switch_session RPC and replays the conversation's recent turns
+ * read-only from disk.
  */
 export class LLMView extends ItemView {
     private plugin: LLMPlugin;
     private llmService: LLMService;
     private chatHistory: ChatHistory;
     private inputArea: InputArea;
+    private conversationPanel: ConversationPanel;
     private requestState: RequestState = {
         isLoading: false,
         error: null,
@@ -48,26 +56,64 @@ export class LLMView extends ItemView {
         return 'bot';
     }
 
+    async onClose() {
+        // Drop the panel's document-level Escape listener when the view goes away.
+        this.conversationPanel?.hide();
+    }
+
     async onOpen() {
         const { containerEl } = this;
         containerEl.empty();
         containerEl.addClass('llm-chat-view');
         this.createChatInterface(containerEl);
-        this.restoreRecentTurns();
+        // Restore the ACTIVE conversation (switch_session history, seeded
+        // last-active, or newest file as before) — never just "newest on
+        // disk", which is wrong once the user can switch conversations.
+        const cfg = this.plugin.settings.piModeConfig;
+        const file = this.llmService.getActiveSessionFile()
+            ?? SessionIndex.latestFile(cfg, this.vaultPath());
+        this.replaySessionFile(file);
     }
 
     private createChatInterface(container: HTMLElement) {
         const chatContainer = container.createDiv({ cls: 'llm-chat-container' });
 
         const historyContainer = chatContainer.createDiv();
-        this.chatHistory = new ChatHistory(historyContainer);
+        this.chatHistory = new ChatHistory(historyContainer, this);
 
         const inputContainer = chatContainer.createDiv();
         this.inputArea = new InputArea(inputContainer, this.app);
 
+        // Conversation list sheet (overlays the chat area)
+        this.conversationPanel = new ConversationPanel(chatContainer, {
+            getEntries: () => this.buildConversationEntries(),
+            isActive: (entry) => entry.sessionId === this.activeSessionIdForHighlight(),
+            isBusy: () => this.llmService.isBusy(),
+            onOpen: (entry) => this.openConversation(entry),
+            onNew: () => this.confirmAndResetSession(),
+            onRename: (entry) => this.renameConversation(entry),
+            onTogglePin: (entry) => this.togglePinConversation(entry),
+            onDelete: (entry) => this.deleteConversation(entry),
+        });
+
         // Pending steer/follow-up queue → hint above the input
         this.llmService.setQueueHandler((q: QueueState) => {
             this.inputArea.setQueueHint(q.steering.length, q.followUp.length);
+        });
+
+        // Extension UI bridge (view-level, survives runs): widgets render as
+        // key-managed cards in the chat, setStatus as the persistent status
+        // strip, set_editor_text pre-fills the prompt input. This is the RPC
+        // host contract — any pi extension works in Obsidian unmodified.
+        this.llmService.setWidgetHandler((key, lines) => {
+            this.chatHistory.upsertExtWidget(key, lines);
+        });
+        this.llmService.setStatusHandler((key, text) => {
+            this.inputArea.setExtStatus(key, text);
+        });
+        this.llmService.setEditorTextHandler((text) => {
+            this.inputArea.setPromptValue(text);
+            this.inputArea.focus();
         });
 
         this.setupEventHandlers();
@@ -91,6 +137,15 @@ export class LLMView extends ItemView {
             this.confirmAndResetSession();
         };
 
+        this.inputArea.onToggleHistory = () => {
+            this.conversationPanel.toggle();
+        };
+
+        this.inputArea.onToggleVerbosity = () => {
+            this.toggleDisplayMode();
+        };
+        this.inputArea.setVerbosity(this.displayMode() === 'verbose');
+
         // Copy / insert / prepend / append action buttons dispatched by ChatHistory
         this.chatHistory.container.addEventListener('llm-action', (event: CustomEvent) => {
             const { action, content } = event.detail;
@@ -98,118 +153,206 @@ export class LLMView extends ItemView {
         });
     }
 
-/**
-     * Re-render a few recent conversation ROUNDS from the current session
-     * jsonl, so reopening the panel never lands on a lying "blank = new chat"
-     * state. Purely presentational (read-only replay): Pi's own context is
-     * untouched, the session continues regardless.
-     *
-     * Scope is deliberately small (last 3 full user→assistant rounds) — this
-     * is a "where was I" cue, not a history browser; cognitive load stays low
-     * and render stays instant. An incomplete last round (user message with no
-     * reply yet, e.g. right after a session-full error) is shown as-is.
-     * Best-effort: any parse/IO failure just leaves the panel empty (same as
-     * before this feature existed).
+    private displayMode(): 'concise' | 'verbose' {
+        return this.plugin.settings.uiPrefs.chatDisplayMode || 'concise';
+    }
+
+    /**
+     * Toggle concise/verbose. Applies to the NEXT run (the current card keeps
+     * whatever it was rendering); decision-point interaction cards show in
+     * both modes.
      */
-    private restoreRecentTurns(maxRounds = 3): void {
-        try {
-            const file = this.latestSessionFile();
-            if (!file) return;
-            const raw = fs.readFileSync(file, 'utf-8');
-            const lines = raw.split('\n');
+    private toggleDisplayMode(): void {
+        const prefs = this.plugin.settings.uiPrefs;
+        prefs.chatDisplayMode = prefs.chatDisplayMode === 'verbose' ? 'concise' : 'verbose';
+        void this.plugin.saveSettings();
+        this.inputArea.setVerbosity(prefs.chatDisplayMode === 'verbose');
+        new Notice(prefs.chatDisplayMode === 'verbose'
+            ? '👁 详细模式：显示每步工具与流式输出'
+            : '😌 简洁模式：只显示最终结果');
+    }
 
-            const restored: ChatMessage[] = [];
-            // Walk backwards assembling full rounds: the latest prose-bearing
-            // assistant message seen so far pairs with the next user message
-            // we hit (in file order that assistant follows the user).
-            let currentAssistant: { content: string; timestamp: number } | null = null;
-            let rounds = 0;
-            for (let i = lines.length - 1; i >= 0 && rounds < maxRounds; i--) {
-                const line = lines[i];
-                if (!line) continue;
-                let e: any;
-                try { e = JSON.parse(line); } catch { continue; }
-                if (e?.type !== 'message') continue;
-                const m = e.message;
-                if (m?.role === 'assistant') {
-                    const text = this.extractText(m.content);
-                    // Only the FIRST (newest, since we scan backwards) prose
-                    // reply of a round is kept — later scans would overwrite
-                    // it with OLDER ones.
-                    if (text && !currentAssistant) {
-                        currentAssistant = { content: text, timestamp: m.timestamp ?? 0 };
-                    }
-                    // tool-only assistant turns (no prose) are skipped
-                } else if (m?.role === 'user') {
-                    const text = this.extractText(m.content);
-                    if (!text) continue;
-                    // This round: assistant (if any) then user, in file order.
-                    if (currentAssistant) {
-                        restored.unshift({
-                            id: `restored-asst-${currentAssistant.timestamp}`,
-                            type: 'assistant',
-                            content: currentAssistant.content,
-                            timestamp: new Date(currentAssistant.timestamp),
-                        });
-                        currentAssistant = null; // never pair across rounds
-                    }
-                    restored.unshift({
-                        id: `restored-user-${m.timestamp ?? i}`,
-                        type: 'user',
-                        content: text,
-                        timestamp: new Date(m.timestamp ?? Date.now()),
-                    });
-                    rounds++;
-                }
+/**
+ * Re-render the tail of a conversation from its session jsonl, so opening
+ * the panel (or switching conversations) never lands on a lying "blank =
+ * new chat" state. Purely presentational (read-only replay): the agent's own
+ * context is untouched, the conversation continues regardless.
+ *
+ * Scope: the last `maxRounds` USER rounds plus everything after them — enough
+ * to recognize where you were without parsing a 5MB transcript. Tool-call
+ * turns render as compact tool lines above the assistant text. An incomplete
+ * last round (user message with no reply yet) is shown as-is. Best-effort:
+ * any parse/IO failure just leaves the panel empty.
+ */
+private replaySessionFile(file: string | null, maxRounds = 20): void {
+    if (!file) return;
+    try {
+        const raw = fs.readFileSync(file, 'utf-8');
+        type Turn = { role: 'user' | 'assistant'; text: string; tools: string[]; ts: number };
+        const turns: Turn[] = [];
+        for (const line of raw.split('\n')) {
+            if (!line) continue;
+            let e: any;
+            try { e = JSON.parse(line); } catch { continue; }
+            if (e?.type !== 'message' || !e.message?.role) continue;
+            const m = e.message;
+            const blocks: any[] = Array.isArray(m.content) ? m.content : [];
+            const text = blocks
+                .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
+                .map((b: any) => b.text)
+                .join('\n')
+                .trim();
+            const tools = blocks
+                .filter((b: any) => b?.type === 'toolCall')
+                .map((b: any) => String(b.name || 'tool'));
+            if (m.role === 'user') {
+                // tool-result-only user entries carry no prose — skip them
+                if (!text) continue;
+                turns.push({ role: 'user', text, tools: [], ts: m.timestamp ?? 0 });
+            } else if (m.role === 'assistant') {
+                if (!text && tools.length === 0) continue;
+                turns.push({ role: 'assistant', text, tools, ts: m.timestamp ?? 0 });
             }
-
-            if (restored.length > 0) {
-                this.chatHistory.addRestoredDivider(file);
-                for (const msg of restored) {
-                    this.chatHistory.addMessage(msg, (c) => this.chatHistory.renderMarkdown(c));
-                }
-            }
-        } catch {
-            // degrade silently: empty panel is the pre-feature behavior
         }
-    }
 
-    /** Concatenate the text blocks of a Pi message content array. */
-    private extractText(content: any): string {
-        if (typeof content === 'string') return content.trim();
-        if (!Array.isArray(content)) return '';
-        return content
-            .filter((c: any) => c?.type === 'text' && typeof c.text === 'string')
-            .map((c: any) => c.text)
-            .join('\n')
-            .trim();
-    }
-
-    /** Most recent *.jsonl in the current backend's session dir, or null. */
-    private latestSessionFile(): string | null {
-        try {
-            const cfg = this.plugin.settings.piModeConfig;
-            let dir = cfg.sessionDir;
-            if (!dir) {
-                const isPrime = (cfg.agentBackend || 'pi') === 'prime';
-                if (isPrime) {
-                    dir = path.join(process.env.HOME || process.env.USERPROFILE || '', '.prime', 'agent', 'sessions');
-                } else {
-                    const adapter: any = this.app.vault.adapter;
-                    const vaultPath: string = adapter?.basePath;
-                    if (!vaultPath) return null;
-                    dir = path.join(vaultPath, '.pi-sessions');
-                }
+        // Keep the last maxRounds user rounds (assistant turns in between ride along).
+        let userCount = 0, cut = 0;
+        for (let i = turns.length - 1; i >= 0; i--) {
+            if (turns[i].role === 'user') {
+                userCount++;
+                if (userCount >= maxRounds) { cut = i; break; }
             }
-            const latest = fs.readdirSync(dir)
-                .filter(f => f.endsWith('.jsonl'))
-                .sort()
-                .pop();
-            return latest ? path.join(dir, latest) : null;
-        } catch {
-            return null;
         }
+        const kept = turns.slice(cut);
+        if (kept.length === 0) return;
+
+        this.chatHistory.addRestoredDivider(file);
+        const showTools = this.displayMode() === 'verbose';
+        for (const t of kept) {
+            if (t.role === 'user') {
+                this.chatHistory.addMessage({
+                    id: `replay-user-${t.ts}`,
+                    type: 'user',
+                    content: t.text,
+                    timestamp: new Date(t.ts || Date.now()),
+                });
+            } else {
+                this.chatHistory.addMessageSilent({
+                    id: `replay-asst-${t.ts}`,
+                    type: 'assistant',
+                    content: t.text || `（${t.tools.length} 次工具调用）`,
+                    timestamp: new Date(t.ts || Date.now()),
+                });
+                this.chatHistory.addReplayedAssistantTurn(
+                    t.text,
+                    showTools ? t.tools : [],
+                    new Date(t.ts || Date.now())
+                );
+            }
+        }
+    } catch {
+        // degrade silently: empty panel is the pre-feature behavior
     }
+}
+
+// ---------------------------------------------------------------------------
+// Conversations (session list / switching / rename / pin / delete)
+// ---------------------------------------------------------------------------
+
+private vaultPath(): string {
+    const adapter: any = this.app.vault.adapter;
+    return adapter?.basePath ?? '';
+}
+
+private backend(): AgentBackend {
+    return this.plugin.settings.piModeConfig.agentBackend || 'pi';
+}
+
+private buildConversationEntries(): SessionEntry[] {
+    return SessionIndex.listSessions(
+        this.plugin.settings.piModeConfig,
+        this.vaultPath(),
+        this.plugin.sessionStore.conversationMeta()
+    );
+}
+
+/** Session id used for highlighting: live agent binding, else persisted last-active. */
+private activeSessionIdForHighlight(): string | null {
+    return this.llmService.getActiveSessionId()
+        ?? this.plugin.sessionStore.getLastActive(this.backend());
+}
+
+/** Command entry: Obsidian quick-switcher grammar over conversation titles. */
+public openConversationPicker(): void {
+    const entries = this.buildConversationEntries();
+    if (entries.length === 0) {
+        new Notice('还没有历史对话');
+        return;
+    }
+    new ConversationPickerModal(this.app, entries, (entry) => this.openConversation(entry)).open();
+}
+
+/**
+ * Continue another conversation: rebind the agent (switch_session RPC on a
+ * live idle process, flags for the next spawn otherwise), point the UI at
+ * it and replay its tail. Blocked while a run is in flight — a run belongs
+ * to the conversation it started in.
+ */
+private async openConversation(entry: SessionEntry): Promise<void> {
+    if (this.llmService.isBusy()) {
+        new Notice('Agent 正在处理当前对话，完成后再切换');
+        return;
+    }
+    if (entry.sessionId === this.activeSessionIdForHighlight()) {
+        this.conversationPanel.hide();
+        return;
+    }
+    try {
+        await this.llmService.switchToSession(entry.sessionId, entry.file);
+        await this.plugin.sessionStore.setLastActive(this.backend(), entry.sessionId);
+        this.chatHistory.clear();
+        this.replaySessionFile(entry.file);
+        this.conversationPanel.hide();
+        new Notice(`已切换对话：${entry.title}`);
+    } catch (e) {
+        new Notice('切换对话失败：' + (e instanceof Error ? e.message : String(e)));
+    }
+}
+
+private renameConversation(entry: SessionEntry): void {
+    new RenameConversationModal(this.app, entry.title, async (title) => {
+        await this.plugin.sessionStore.setTitle(entry.sessionId, title);
+        this.conversationPanel.refresh();
+    }).open();
+}
+
+private async togglePinConversation(entry: SessionEntry): Promise<void> {
+    await this.plugin.sessionStore.togglePin(entry.sessionId);
+    this.conversationPanel.refresh();
+}
+
+private deleteConversation(entry: SessionEntry): void {
+    const isActive = entry.sessionId === this.activeSessionIdForHighlight();
+    if (isActive && this.llmService.isBusy()) {
+        new Notice('Agent 正在处理这个对话，完成后再删除');
+        return;
+    }
+    new DeleteConversationModal(this.app, entry, isActive, async () => {
+        try {
+            SessionIndex.moveToTrash(entry.file);
+            await this.plugin.sessionStore.removeMeta(entry.sessionId);
+            if (isActive) {
+                await this.llmService.forgetActiveSession();
+                await this.plugin.sessionStore.setLastActive(this.backend(), null);
+                this.chatHistory.clear();
+            }
+            this.conversationPanel.refresh();
+            new Notice('已删除对话（文件移入 .trash，可手动恢复）');
+        } catch (e) {
+            new Notice('删除失败：' + (e instanceof Error ? e.message : String(e)));
+        }
+    }).open();
+}
 
     private async sendMessage(quickQueue = false) {
         let prompt = this.inputArea.getPromptValue().trim();
@@ -300,19 +443,41 @@ export class LLMView extends ItemView {
             streamingEl = this.chatHistory.addProgressMessage('', 'chat');
             this.runCardEl = streamingEl;
             let accumulated = '';
+            // Concise mode: process output collapses to ONE status line
+            // (tool progress / "generating"), only the final result renders.
+            // The full trace keeps flowing into dataset.rawContent-free path
+            // in verbose. Interaction cards are NOT affected — decision
+            // points stay visible in both modes.
+            const concise = this.displayMode() === 'concise';
+            let streamedOnce = false;
+            let toolCount = 0;
 
             const request: LLMRequest = {
                 prompt,
                 signal: this.currentAbortController.signal,
                 onStreamChunk: (chunk: string) => {
                     accumulated += chunk;
-                    this.chatHistory.appendToProgressMessage(streamingEl!, chunk);
+                    if (concise) {
+                        if (!streamedOnce) {
+                            streamedOnce = true;
+                            this.chatHistory.updateRunStatus(streamingEl!, '✍ 正在生成回复…');
+                        }
+                    } else {
+                        this.chatHistory.appendToProgressMessage(streamingEl!, chunk);
+                    }
                 },
                 onToolStart: (toolName: string) => {
-                    this.chatHistory.appendToolCall(streamingEl!, toolName, false);
+                    if (concise) {
+                        toolCount++;
+                        this.chatHistory.updateRunStatus(streamingEl!, `⚙ ${toolName}（第 ${toolCount} 个工具）…`);
+                    } else {
+                        this.chatHistory.appendToolCall(streamingEl!, toolName, false);
+                    }
                 },
                 onToolEnd: (toolName: string, isError: boolean, result?: string) => {
-                    this.chatHistory.appendToolCall(streamingEl!, toolName, isError, result);
+                    if (!concise) {
+                        this.chatHistory.appendToolCall(streamingEl!, toolName, isError, result);
+                    }
                 },
                 onDialogRequest: async (req) => this.handleDialogRequest(req),
                 onNotify: (req) => this.handleNotify(req),
@@ -331,15 +496,24 @@ export class LLMView extends ItemView {
                 throw new Error(response.error);
             }
 
-            const finalText = accumulated || response.result || '_(no response)_';
+            // Concise: the agent's own final text is the result (accumulated
+            // would also carry prime's intermediate internal-run texts).
+            // Verbose: keep continuity with what streamed.
+            const finalText = (concise
+                ? (response.result || accumulated)
+                : (accumulated || response.result)) || '_(no response)_';
 
-            // Finalize the streaming card: render markdown + add action buttons
-            streamingEl.removeClass('llm-progress-message');
-            const textEl = streamingEl.querySelector('.llm-progress-text');
-            if (textEl) {
-                textEl.innerHTML = this.chatHistory.renderMarkdown(finalText);
-            }
+            // Finalize the streaming card: markdown via Obsidian's renderer,
+            // tool-trace lines preserved above the final text, action buttons.
+            await this.chatHistory.finalizeRunCard(streamingEl, finalText);
             this.chatHistory.addActionButtonsToMessage(streamingEl, finalText);
+
+            // Run completed in this conversation → persist it as the one the
+            // user is in (restart resume + list highlighting).
+            const activeId = this.llmService.getActiveSessionId();
+            if (activeId) {
+                await this.plugin.sessionStore.setLastActive(this.backend(), activeId);
+            }
         } catch (error) {
             // Finalize the streaming card so it doesn't stay in the
             // spinning "running" state after a failure or cancel.
@@ -401,30 +575,41 @@ private async handleDialogRequest(req: any): Promise<any> {
         }
     }
 
+    /**
+     * Insert at the cursor of the ACTIVE note. The chat dock usually holds
+     * focus when these buttons are clicked, so "most recent leaf" cannot be
+     * trusted (it would be the chat itself) — resolve the note first, then
+     * any existing editor for it, opening one only if needed.
+     */
     public async insertAtCursor(text: string): Promise<boolean> {
-        let leaf = this.app.workspace.getMostRecentLeaf();
-        if (!leaf) {
+        const file = this.app.workspace.getActiveFile();
+        if (!file) {
             new Notice('No active note found.');
             return false;
         }
 
-        if (!(leaf.view instanceof MarkdownView)) {
-            leaf = this.app.workspace.getLeaf(false);
-            await leaf.setViewState({
-                type: 'markdown',
-                state: leaf.view.getState()
-            });
+        let view: MarkdownView | null = null;
+        for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+            if (leaf.view instanceof MarkdownView && leaf.view.file === file) {
+                view = leaf.view;
+                break;
+            }
         }
-
-        if (!(leaf.view instanceof MarkdownView)) {
+        if (!view) {
+            const leaf = this.app.workspace.getLeaf(false);
+            await leaf.openFile(file);
+            if (leaf.view instanceof MarkdownView) {
+                view = leaf.view;
+            }
+        }
+        if (!view) {
             new Notice('Failed to open a markdown view.');
             return false;
         }
 
-        const editor = leaf.view.editor;
-        const cursor = editor.getCursor();
-        editor.replaceRange(text, cursor);
-        new Notice('Inserted at cursor position');
+        const editor = view.editor;
+        editor.replaceRange(text, editor.getCursor());
+        new Notice('已插入到光标位置');
         return true;
     }
 
@@ -433,7 +618,7 @@ private async handleDialogRequest(req: any): Promise<any> {
         if (activeFile) {
             const currentContent = await this.app.vault.read(activeFile);
             await this.app.vault.modify(activeFile, text + '\n\n' + currentContent);
-            new Notice('Prepended to current note');
+            new Notice('已插入到笔记顶部');
             return true;
         }
         new Notice('No active note to prepend to');
@@ -444,7 +629,7 @@ private async handleDialogRequest(req: any): Promise<any> {
         const activeFile = this.app.workspace.getActiveFile();
         if (activeFile) {
             await this.app.vault.append(activeFile, '\n\n' + text);
-            new Notice('Appended to current note');
+            new Notice('已插入到笔记结尾');
             return true;
         }
         new Notice('No active note to append to');
@@ -507,8 +692,12 @@ private async handleDialogRequest(req: any): Promise<any> {
             try {
                 if (archive) await this.archiveTranscript();
                 await this.llmService.resetConversation();
+                // A brand-new conversation: clear the persisted pointer (its
+                // id is only learned after the first prompt).
+                await this.plugin.sessionStore.setLastActive(this.backend(), null);
                 this.chatHistory.clear();
-                new Notice('🧹 新会话已开始' + (archive ? '（旧对话已存为笔记）' : ''));
+                this.conversationPanel.refresh();
+                new Notice('🧹 新对话已开始' + (archive ? '（旧对话已存为笔记）' : ''));
             } catch (e) {
                 new Notice('Failed to start new session: ' + (e instanceof Error ? e.message : String(e)));
             }

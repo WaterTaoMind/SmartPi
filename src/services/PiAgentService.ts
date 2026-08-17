@@ -4,6 +4,7 @@ import { App, MarkdownView } from 'obsidian';
 import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState } from '../core/types';
 import { logger } from '../utils/smartLogger';
 import { PathResolver } from '../utils/pathUtils';
+import { SessionIndex } from '../sessions/SessionIndex';
 import * as path from 'path';
 import * as fs from 'fs';
 
@@ -103,10 +104,23 @@ export class PiAgentService {
      * be newest on disk (which would resurrect a stale one after 🧹).
      */
     private currentSessionId: string | null = null;
+    /**
+     * Jsonl backing currentSessionId (authoritative source: get_state).
+     * Used by the UI for restore-on-open and highlight of the active
+     * conversation — filename sorting alone is wrong once the user can
+     * switch to older conversations.
+     */
+    private currentSessionFile: string | null = null;
     /** The --session-id passed to the pi subprocess (pi backend only). */
     private sessionIdForSpawn: string | null = null;
     /** True right after a fresh-spawn reset: prime must NOT switch_session back to the old jsonl. */
     private skipSessionResume = false;
+    /**
+     * Prime: explicit switch target for the NEXT spawn's switch_session (set
+     * by switchToSession when no live process exists). Wins over both the
+     * skip flag and the pre-spawn latest-file fallback.
+     */
+    private pendingPrimeSessionFile: string | null = null;
 
     // --- Backend-aware helpers (pi vs prime-agent) ---
 
@@ -132,6 +146,13 @@ export class PiAgentService {
     private pendingRequests: Array<{ resolve: (v: LLMResponse) => void; reject: (e: Error) => void }> = [];
     private queueState: QueueState = { steering: [], followUp: [] };
     private onQueueChange?: (state: QueueState) => void;
+
+    // --- Extension UI bridge (view-level, survives runs & respawns):
+    // widgets/status are persistent UI state owned by extensions, not
+    // per-run callbacks — the queue-handler pattern, not the stream callbacks.
+    private onWidgetUpdate?: (key: string, lines: string[] | null, placement?: string) => void;
+    private onStatusUpdate?: (key: string, text: string | null) => void;
+    private onEditorText?: (text: string) => void;
 
     // --- Prime deferred settle: agent_end marks ONE internal run (retry /
     // continuation / queued-action runs each emit their own agent_end), so the
@@ -363,10 +384,14 @@ export class PiAgentService {
             fs.mkdirSync(sessionDir, { recursive: true });
         }
 
-        // Prime-agent spawns a NEW empty session file on startup; capture the
-        // pre-spawn newest session so we can switch_session back to it below
-        // (switch to "latest file" would target the just-created empty one).
-        const preSpawnSessionFile = this.isPrime ? this.resolveLatestSessionFile() : null;
+        // Prime-agent spawns a NEW empty session file on startup; switch back
+        // to the conversation the user is in. An explicit pending target (from
+        // switchToSession on a dead process) wins; otherwise capture the
+        // pre-spawn newest session ("latest file" after spawn would target
+        // the just-created empty stub).
+        const preSpawnSessionFile = this.isPrime
+            ? (this.pendingPrimeSessionFile ?? this.resolveLatestSessionFile())
+            : null;
 
         const args = [
             '--mode', 'rpc',
@@ -450,26 +475,147 @@ export class PiAgentService {
 
         // Wait for RPC to be ready by sending a get_state probe
         await this.waitForReady();
-        // Adopt the spawned id as the active session so a later restart
-        // reattaches to it (see resolveSessionId).
-        if (!this.isPrime) {
-            this.currentSessionId = this.sessionIdForSpawn;
-        }
         // Prime-agent: sessions are daemon-owned and resumed via the
         // switch_session RPC command (its CLI has no --session-id; --resume
         // only works while the daemon does NOT hold the session active).
         // Verified 2026-08-11: switch_session restores full context.
-        if (this.isPrime && !this.skipSessionResume) {
-            if (preSpawnSessionFile) {
-                try {
-                    await this.sendCommand({ type: 'switch_session', sessionPath: preSpawnSessionFile }, 15000);
+        if (this.isPrime && !this.skipSessionResume && preSpawnSessionFile) {
+            try {
+                const resp = await this.sendCommand({ type: 'switch_session', sessionPath: preSpawnSessionFile }, 15000);
+                if (resp.data && resp.data.cancelled) {
+                    logger.warn('⚠️', `Prime Agent switch_session cancelled by extension`);
+                } else {
                     logger.info('🔗', `Prime Agent resumed session: ${preSpawnSessionFile}`);
-                } catch (e) {
-                    logger.warn('⚠️', `Prime Agent switch_session failed: ${e}`);
                 }
+            } catch (e) {
+                logger.warn('⚠️', `Prime Agent switch_session failed: ${e}`);
             }
         }
         this.skipSessionResume = false;
+        this.pendingPrimeSessionFile = null;
+        // Adopt the active session from the agent's own state: get_state
+        // reports sessionId + sessionFile, which reflects both the pi
+        // --session-id we just passed and the prime switch above (and would
+        // catch an extension cancelling the switch). Falls back to the
+        // spawn-time id for pi when state is unavailable.
+        await this.syncActiveSession();
+    }
+
+    /**
+     * Sync currentSessionId/currentSessionFile from get_state — the
+     * authoritative view of which session the agent is bound to. Called after
+     * spawn/switch/reset and at settle so the UI (restore-on-open, active
+     * highlight) never has to guess from disk filenames.
+     */
+    private async syncActiveSession(): Promise<void> {
+        try {
+            const response = await this.sendCommand({ type: 'get_state' }, 5000);
+            const d = response.data || {};
+            if (typeof d.sessionId === 'string' && d.sessionId) {
+                this.currentSessionId = d.sessionId;
+            }
+            if (typeof d.sessionFile === 'string' && d.sessionFile) {
+                this.currentSessionFile = d.sessionFile;
+            }
+        } catch (e) {
+            logger.debug('ℹ️', `get_state sync failed: ${e}`);
+        }
+        if (!this.isPrime && !this.currentSessionId && this.sessionIdForSpawn) {
+            this.currentSessionId = this.sessionIdForSpawn;
+        }
+    }
+
+    /**
+     * Switch the agent to another conversation (its session jsonl).
+     * Both backends expose switch_session over RPC, so a live idle process is
+     * rebound in place; a busy agent refuses (its run belongs to the current
+     * conversation). With no live process the flags simply steer the next
+     * spawn (pi: --session-id; prime: pending switch target).
+     */
+    async switchToSession(sessionId: string, sessionFile: string): Promise<void> {
+        if (this.busy) {
+            throw new Error('Agent is running — stop it before switching conversations.');
+        }
+        this.currentSessionId = sessionId;
+        this.currentSessionFile = sessionFile;
+        this.accumulatedText = '';
+        if (this.process && this.isReady) {
+            try {
+                const resp = await this.sendCommand({ type: 'switch_session', sessionPath: sessionFile }, 15000);
+                if (resp.data && resp.data.cancelled) {
+                    throw new Error('Session switch cancelled by an extension');
+                }
+                await this.syncActiveSession();
+            } catch (e) {
+                // Unknown agent state — force a clean respawn on the target
+                // instead of risking a UI/agent session divergence.
+                this.shutdown();
+                if (this.isPrime) this.pendingPrimeSessionFile = sessionFile;
+                throw e;
+            }
+        } else if (this.isPrime) {
+            this.pendingPrimeSessionFile = sessionFile;
+            this.skipSessionResume = false;
+        }
+    }
+
+    /**
+     * Reattach to a persisted conversation on plugin load: if the stored
+     * session's jsonl still exists, make it the active session so a restart
+     * lands back where the user left, not whichever file happens to be newest.
+     */
+    seedSessionId(sessionId: string): void {
+        if (this.busy || this.currentSessionId) return;
+        const file = SessionIndex.findFileForSession(this.piConfig, this.getVaultPath(), sessionId);
+        if (!file) return;
+        this.currentSessionId = sessionId;
+        this.currentSessionFile = file;
+        // Prime reattaches via post-spawn switch_session — make the seeded
+        // conversation that target (otherwise spawn falls back to newest file).
+        if (this.isPrime) {
+            this.pendingPrimeSessionFile = file;
+        }
+        logger.debug('🔗', `Seeded active session ${sessionId} (${path.basename(file)})`);
+    }
+
+    /** Id of the conversation the agent is bound to (null before first spawn). */
+    getActiveSessionId(): string | null {
+        return this.currentSessionId;
+    }
+
+    /** Jsonl of the active conversation, when known (get_state / switch). */
+    getActiveSessionFile(): string | null {
+        return this.currentSessionFile;
+    }
+
+    /**
+     * Detach from the active conversation WITHOUT spawning a replacement —
+     * used when the active conversation is deleted: the agent is rebound to a
+     * fresh id lazily on the next prompt, so no orphan process is started
+     * just to throw it away.
+     */
+    async forgetActiveSession(): Promise<void> {
+        if (this.process && this.isReady) {
+            try {
+                await this.sendCommand({ type: 'new_session' });
+                this.currentSessionId = null;
+                this.currentSessionFile = null;
+                this.accumulatedText = '';
+                await this.syncActiveSession();
+                return;
+            } catch (e) {
+                logger.warn('⚠️', `new_session RPC failed (${e}); detaching to fresh id`);
+                this.shutdown();
+            }
+        }
+        this.currentSessionId =
+            'obsidian-' + (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+        this.currentSessionFile = null;
+        this.pendingPrimeSessionFile = null;
+        if (this.isPrime) {
+            this.skipSessionResume = true;
+        }
+        this.accumulatedText = '';
     }
 
     /**
@@ -494,9 +640,12 @@ export class PiAgentService {
      * Keep currentSessionId in sync with the newest jsonl's header. This is
      * how we learn the UUID Pi generated for a `new_session` (that file only
      * appears after the next prompt, with a Pi-chosen id we never see over
-     * RPC). Runs once per sendRequest; cheap (one readdir + 4KB read).
+     * RPC). Only runs while NO session is active: once the user has a
+     * conversation (switch/seed/adopt), disk-newest must never clobber it —
+     * the authoritative source for those is get_state (syncActiveSession).
      */
     private adoptSessionIdFromDisk(): void {
+        if (this.currentSessionId) return;
         try {
             const dir = this.resolveSessionDir();
             const latest = fs.readdirSync(dir)
@@ -504,10 +653,12 @@ export class PiAgentService {
                 .sort()
                 .pop();
             if (!latest) return;
-            const id = this.readSessionIdFromFile(path.join(dir, latest));
-            if (id && id !== this.currentSessionId) {
+            const file = path.join(dir, latest);
+            const id = this.readSessionIdFromFile(file);
+            if (id) {
                 logger.debug('🔗', `Adopted session id ${id} from ${latest}`);
                 this.currentSessionId = id;
+                this.currentSessionFile = file;
             }
         } catch {
             // best-effort
@@ -611,21 +762,13 @@ export class PiAgentService {
     }
 
     /**
-     * Resolve session directory path.
+     * Resolve session directory path (shared with SessionIndex — the single
+     * implementation lives there).
      * Prime-agent defaults to ~/.prime/agent/sessions (its own daemon-managed
      * location) rather than the vault-local .pi-sessions dir.
      */
     private resolveSessionDir(): string {
-        if (this.piConfig.sessionDir) {
-            return this.piConfig.sessionDir;
-        }
-        if (this.isPrime) {
-            const home = process.env.HOME || process.env.USERPROFILE || '';
-            return path.join(home, '.prime', 'agent', 'sessions');
-        }
-        // Default: <vault>/.pi-sessions
-        const vaultPath = this.getVaultPath();
-        return path.join(vaultPath, '.pi-sessions');
+        return SessionIndex.resolveSessionDir(this.piConfig, this.getVaultPath());
     }
 
     /**
@@ -956,7 +1099,14 @@ export class PiAgentService {
             case 'extension_ui_request': {
                 // Dialog methods (select/confirm/input/editor) block the agent
                 // until the client sends extension_ui_response with matching id.
-                // Fire-and-forget methods (notify/setStatus/setWidget) don't need a response.
+                // Fire-and-forget methods don't need a response — they are the
+                // RPC host's UI contract (see pi's modes/rpc/rpc-mode.js):
+                // notify, setStatus, setWidget (string-array variant; TUI
+                // component factories are dropped on the pi side), setTitle
+                // (terminal title — not mapped in Obsidian) and
+                // set_editor_text (pasteToEditor). Fields verified against
+                // pi's RPC implementation: widgetKey/widgetLines/widgetPlacement,
+                // statusKey/statusText, text.
                 const method = event.method;
                 const dialogMethods = ['select', 'confirm', 'input', 'editor'];
                 if (dialogMethods.includes(method)) {
@@ -969,6 +1119,26 @@ export class PiAgentService {
                     } else {
                         logger.info('📣', `Pi ext: ${event.message}`);
                     }
+                } else if (method === 'setWidget') {
+                    if (this.onWidgetUpdate && typeof event.widgetKey === 'string') {
+                        const lines = Array.isArray(event.widgetLines)
+                            ? event.widgetLines.map((l: unknown) => String(l))
+                            : null;
+                        this.onWidgetUpdate(event.widgetKey, lines, event.widgetPlacement);
+                    }
+                } else if (method === 'setStatus') {
+                    if (this.onStatusUpdate && typeof event.statusKey === 'string') {
+                        const text = typeof event.statusText === 'string' ? event.statusText : null;
+                        this.onStatusUpdate(event.statusKey, text);
+                    }
+                } else if (method === 'set_editor_text') {
+                    if (this.onEditorText && typeof event.text === 'string') {
+                        this.onEditorText(event.text);
+                    }
+                } else if (method === 'setTitle') {
+                    // Terminal-window-title semantics; no meaningful Obsidian
+                    // mapping — deliberately not bridged (documented).
+                    logger.debug('ℹ️', `Pi ext setTitle ignored: ${event.title}`);
                 } else {
                     logger.debug('ℹ️', `Pi ext UI fire-and-forget: method=${method}`);
                 }
@@ -1139,6 +1309,9 @@ export class PiAgentService {
         this.accumulatedText = '';
         this.primeLastRunText = '';
         this.primeLastRunError = null;
+        // The run may have been the first in a fresh session (jsonl created
+        // lazily) — pick up the now-authoritative session id/file for the UI.
+        this.syncActiveSession().catch(() => {});
         for (const r of reqs) {
             r.resolve({ result: text });
         }
@@ -1185,6 +1358,25 @@ export class PiAgentService {
     /** UI hook: fired whenever the pending steer/follow-up queues change. */
     setQueueHandler(cb: (state: QueueState) => void): void {
         this.onQueueChange = cb;
+    }
+
+    /**
+     * UI hook: extension widget updates (ctx.ui.setWidget). lines === null
+     * clears the widget with that key. View-level by design — widgets are
+     * persistent extension state, not run state.
+     */
+    setWidgetHandler(cb: (key: string, lines: string[] | null, placement?: string) => void): void {
+        this.onWidgetUpdate = cb;
+    }
+
+    /** UI hook: extension footer status updates (ctx.ui.setStatus). text === null clears. */
+    setStatusHandler(cb: (key: string, text: string | null) => void): void {
+        this.onStatusUpdate = cb;
+    }
+
+    /** UI hook: extension wants the prompt input pre-filled (pasteToEditor). */
+    setEditorTextHandler(cb: (text: string) => void): void {
+        this.onEditorText = cb;
     }
 
     /**
@@ -1282,13 +1474,12 @@ export class PiAgentService {
         if (this.process && this.isReady) {
             try {
                 await this.sendCommand({ type: 'new_session' });
-                // new_session succeeded — clear the active id now; it will be
-                // re-learned from the new jsonl's header on the next message
-                // (see note in sendRequest). Until then a restart falls back
-                // to "newest jsonl", which is briefly the OLD file — but Pi
-                // itself has already rebound to the new session, so the next
-                // spawn's --session-id (old id) just reopens an empty session.
+                // Pick up the NEW session's id/file from get_state right away —
+                // this closes the old gap where a restart before the next
+                // prompt would resurrect the previous conversation.
                 this.currentSessionId = null;
+                this.currentSessionFile = null;
+                await this.syncActiveSession();
                 logger.info('🧹', `${this.isPrime ? 'Prime Agent' : 'Pi'} session reset via RPC`);
                 this.accumulatedText = '';
                 return;

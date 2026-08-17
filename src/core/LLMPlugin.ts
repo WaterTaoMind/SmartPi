@@ -4,6 +4,7 @@ import { LLMView } from '../ui/LLMView';
 import { LLMSettingTab } from '../ui/SettingsTab';
 import { StyleManager } from '../ui/styles/StyleManager';
 import { LLMService } from '../services/LLMService';
+import { SessionStore } from '../sessions/SessionStore';
 import { configureLogger } from '../utils/smartLogger';
 
 /**
@@ -13,6 +14,7 @@ import { configureLogger } from '../utils/smartLogger';
 export class LLMPlugin extends Plugin {
     settings: LLMPluginSettings;
     llmService: LLMService;
+    sessionStore: SessionStore;
     private styleManager: StyleManager;
 
     async onload() {
@@ -20,6 +22,16 @@ export class LLMPlugin extends Plugin {
 
         this.styleManager = new StyleManager();
         this.llmService = new LLMService(this.settings, this.app);
+        this.sessionStore = new SessionStore(this);
+
+        // Reattach to the conversation the user was in (per backend), so a
+        // restart continues it instead of whichever jsonl is newest on disk.
+        const lastActive = this.sessionStore.getLastActive(
+            this.settings.piModeConfig.agentBackend || 'pi'
+        );
+        if (lastActive) {
+            this.llmService.seedSessionId(lastActive);
+        }
 
         this.addSettingTab(new LLMSettingTab(this.app, this));
         this.registerView('llm-view', (leaf) => new LLMView(leaf, this));
@@ -28,6 +40,11 @@ export class LLMPlugin extends Plugin {
             id: 'open-smartpi',
             name: 'Open SmartPi',
             callback: () => this.activateView(),
+        });
+        this.addCommand({
+            id: 'open-conversation',
+            name: '打开对话…',
+            callback: () => this.openConversationPicker(),
         });
         this.addCommand({
             id: 'new-session',
@@ -69,6 +86,16 @@ export class LLMPlugin extends Plugin {
             DEFAULT_SETTINGS.piModeConfig,
             loaded?.piModeConfig
         );
+        this.settings.conversations = Object.assign(
+            {},
+            DEFAULT_SETTINGS.conversations,
+            loaded?.conversations
+        );
+        this.settings.uiPrefs = Object.assign(
+            {},
+            DEFAULT_SETTINGS.uiPrefs,
+            loaded?.uiPrefs
+        );
         configureLogger({ debug: false });
     }
 
@@ -79,6 +106,22 @@ export class LLMPlugin extends Plugin {
 
     public getLLMService(): LLMService {
         return this.llmService;
+    }
+
+    /**
+     * Open the conversation quick-switcher. Reveals an existing view instead
+     * of recreating it (activateView detaches leaves, which would wipe the
+     * visible chat for no reason).
+     */
+    private async openConversationPicker() {
+        let view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+        if (!(view instanceof LLMView)) {
+            await this.activateView();
+            view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+        }
+        if (view instanceof LLMView) {
+            view.openConversationPicker();
+        }
     }
 
     private initLeaf(): void {

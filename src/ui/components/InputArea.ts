@@ -1,5 +1,5 @@
 import { App } from 'obsidian';
-import { SendIcon, StopIcon, NewSessionIcon } from '../../constants/icons';
+import { SendIcon, StopIcon, NewSessionIcon, HistoryIcon, EyeIcon } from '../../constants/icons';
 
 /**
  * SmartPi input area — Pi-only.
@@ -25,17 +25,29 @@ export class InputArea {
     private insertBtn: HTMLButtonElement;
     private queueBtn: HTMLButtonElement;
     private newSessionBtn: HTMLButtonElement;
+    private historyBtn: HTMLButtonElement;
+    private verbosityBtn: HTMLButtonElement;
+    private extStatusEl: HTMLElement;
+    private extStatuses = new Map<string, string>();
     private mode: 'kick' | 'queue' = 'kick';
 
     public onSendMessage: () => void = () => {};
     public onSendAsQueue: () => void = () => {};
     public onCancelRequest: () => void = () => {};
     public onNewSession: () => void = () => {};
+    public onToggleHistory: () => void = () => {};
+    public onToggleVerbosity: () => void = () => {};
 
     constructor(container: HTMLElement, private app: App) {
         this.container = container;
 
         const unified = this.container.createDiv({ cls: 'llm-unified-input-container' });
+
+        // Extension status strip (ctx.ui.setStatus): persistent key→text map
+        // merged into one line — the Obsidian counterpart of the TUI footer.
+        // Distinct from the run-status strip below, which is run-scoped.
+        this.extStatusEl = unified.createDiv({ cls: 'llm-ext-status' });
+        this.extStatusEl.style.display = 'none';
 
         // Run-status strip: only visible while the agent is processing.
         this.statusEl = unified.createDiv({ cls: 'llm-run-status' });
@@ -67,6 +79,26 @@ export class InputArea {
 
         this.insertBtn.addEventListener('click', () => this.setMode('kick'));
         this.queueBtn.addEventListener('click', () => this.setMode('queue'));
+
+        // Concise/verbose display toggle: how much of the agent's process
+        // the chat shows while a run is active. Persisted; applies to the
+        // next run.
+        this.verbosityBtn = controls.createEl('button', {
+            cls: 'llm-new-session-button llm-verbosity-button',
+            attr: { 'data-tooltip': '简洁模式：只显示最终结果' }
+        });
+        this.verbosityBtn.innerHTML = EyeIcon;
+        this.verbosityBtn.addEventListener('click', () => this.onToggleVerbosity());
+
+        // Conversation list (history): same low-profile affordance as the
+        // new-session button. Opening the list while a run is active is fine
+        // — only switching conversations is guarded.
+        this.historyBtn = controls.createEl('button', {
+            cls: 'llm-new-session-button llm-history-button',
+            attr: { 'data-tooltip': '对话列表（查找 / 切换历史对话）' }
+        });
+        this.historyBtn.innerHTML = HistoryIcon;
+        this.historyBtn.addEventListener('click', () => this.onToggleHistory());
 
         // New-session: a low-profile always-visible affordance (state change
         // is human-triggered per the "纯被动工具" positioning). Disabled while
@@ -108,6 +140,34 @@ export class InputArea {
     /** Current delivery mode as understood by the caller: kick → 'steer', queue → 'followUp'. */
     getMode(): 'steer' | 'followUp' {
         return this.mode === 'queue' ? 'followUp' : 'steer';
+    }
+
+    /** Reflect the persisted display mode on the toggle button. */
+    setVerbosity(verbose: boolean): void {
+        this.verbosityBtn.toggleClass('is-active', verbose);
+        this.verbosityBtn.setAttribute('data-tooltip', verbose
+            ? '详细模式：显示每步工具与流式输出（点击切回简洁）'
+            : '简洁模式：只显示最终结果（点击查看每步过程）');
+    }
+
+    /**
+     * Extension status line (ctx.ui.setStatus): key→text map, null clears
+     * the key, strip hides when empty. Insertion order is preserved.
+     */
+    setExtStatus(key: string, text: string | null): void {
+        if (text === null) {
+            this.extStatuses.delete(key);
+        } else {
+            this.extStatuses.set(key, text);
+        }
+        const texts = Array.from(this.extStatuses.values());
+        if (texts.length === 0) {
+            this.extStatusEl.style.display = 'none';
+            this.extStatusEl.setText('');
+        } else {
+            this.extStatusEl.style.display = '';
+            this.extStatusEl.setText(texts.join(' · '));
+        }
     }
 
     private setMode(mode: 'kick' | 'queue') {

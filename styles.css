@@ -63,6 +63,7 @@ body {
 }
 
 .llm-chat-container {
+  position: relative; /* anchors the conversation panel sheet (absolute inset:0) */
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1941,4 +1942,261 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 50%;
+}
+
+/* ==========================================================================
+   Conversation panel (对话列表) — sheet over the chat view
+   ========================================================================== */
+
+/* History button reuses .llm-new-session-button sizing; just space it */
+.llm-history-button {
+  margin-right: 6px;
+}
+
+.llm-conversation-panel {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-md);
+  box-shadow: var(--llm-shadow-menu);
+  animation: llm-message-in 180ms var(--llm-ease);
+}
+
+.llm-conversation-panel-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 10px 8px;
+  border-bottom: 1px solid var(--background-modifier-border);
+}
+
+.llm-conversation-panel-title {
+  flex: 1 1 auto;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-normal);
+}
+
+.llm-conversation-panel-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  background: transparent;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.llm-conversation-panel-button:hover {
+  color: var(--text-normal);
+  border-color: var(--text-muted);
+}
+
+.llm-conversation-panel-button svg {
+  width: 14px;
+  height: 14px;
+}
+
+.llm-conversation-list {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 6px;
+}
+
+.llm-conversation-group-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  padding: 10px 6px 4px;
+  user-select: none;
+}
+
+.llm-conversation-item {
+  position: relative;
+  padding: 7px 8px;
+  border-radius: var(--llm-radius-sm);
+  cursor: pointer;
+  transition: background var(--llm-dur) ease;
+}
+
+.llm-conversation-item:hover {
+  background: var(--background-modifier-hover);
+}
+
+.llm-conversation-item-active {
+  background: var(--llm-accent-soft);
+}
+
+.llm-conversation-item-title {
+  font-size: 12.5px;
+  color: var(--text-normal);
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  padding-right: 76px; /* keep room for hover actions */
+}
+
+.llm-conversation-item-meta {
+  font-size: 11px;
+  color: var(--text-faint);
+  margin-top: 2px;
+}
+
+/* Hover actions: pin / rename / delete (top-right, quiet until hover) */
+.llm-conversation-item-actions {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--llm-dur) ease;
+}
+
+.llm-conversation-item:hover .llm-conversation-item-actions,
+.llm-conversation-item-actions:focus-within {
+  opacity: 1;
+}
+
+.llm-conversation-item-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  background: var(--background-primary);
+  border: 1px solid transparent;
+  border-radius: var(--llm-radius-sm);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.llm-conversation-item-action:hover {
+  color: var(--text-normal);
+  border-color: var(--background-modifier-border);
+}
+
+.llm-conversation-item-action svg {
+  width: 12px;
+  height: 12px;
+}
+
+.llm-conversation-item-action.is-pinned {
+  color: var(--interactive-accent);
+}
+
+.llm-conversation-item-action.llm-conversation-item-delete:hover {
+  color: var(--text-error);
+}
+
+.llm-conversation-empty {
+  padding: 40px 16px;
+  text-align: center;
+}
+
+.llm-conversation-empty-title {
+  font-size: 13px;
+  color: var(--text-muted);
+  margin-bottom: 6px;
+}
+
+.llm-conversation-empty-hint {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  line-height: 1.6;
+}
+
+/* Replayed tool-only assistant turn note */
+.llm-replayed-tools-only {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  font-style: italic;
+}
+
+/* Markdown rendered by Obsidian's renderer inside message bodies — the
+   .llm-chat-text typography above styles the common blocks; these cover
+   renderer-specific bits. */
+.llm-chat-text.markdown-rendered img {
+  max-width: 100%;
+}
+
+.llm-chat-text.markdown-rendered hr {
+  border: none;
+  border-top: 1px solid var(--background-modifier-border);
+  margin: 12px 0;
+}
+
+.llm-chat-text.markdown-rendered .task-list-item {
+  list-style: none;
+}
+
+/* ==========================================================================
+   Concise/verbose display toggle + concise run status line
+   ========================================================================== */
+
+.llm-verbosity-button.is-active {
+  color: var(--interactive-accent);
+  border-color: var(--interactive-accent);
+}
+
+/* Concise mode: the single liveness line inside a running card */
+.llm-run-status-line {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 2px 0;
+  animation: llm-fade-in 200ms ease;
+}
+
+/* ==========================================================================
+   Extension UI bridge: widgets (ctx.ui.setWidget) + status (ctx.ui.setStatus)
+   ========================================================================== */
+
+.llm-ext-widget {
+  border: 1px solid var(--background-modifier-border);
+  border-left: 2px solid var(--interactive-accent);
+  border-radius: var(--llm-radius-sm);
+  background: var(--background-secondary);
+  padding: 8px 10px;
+  margin: 6px 0 14px;
+  animation: llm-message-in 200ms var(--llm-ease);
+}
+
+.llm-ext-widget-main {
+  font-size: 12.5px;
+  color: var(--text-normal);
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+
+.llm-ext-widget-meta {
+  font-size: 11px;
+  color: var(--text-faint);
+  margin-top: 2px;
+}
+
+/* Persistent extension status strip above the input (TUI footer counterpart) */
+.llm-ext-status {
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 0 2px 4px;
+  border-left: 2px solid var(--background-modifier-border);
+  padding-left: 8px;
+  animation: llm-fade-in 200ms ease;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

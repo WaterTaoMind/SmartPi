@@ -15,8 +15,41 @@ export interface PiModeConfig {
     attachCurrentNote: boolean;            // Explicitly attach open note (+selection) as context (default false)
 }
 
+/** UI metadata for one conversation, keyed by session id (SessionStore). */
+export interface ConversationMeta {
+    /** Custom title; overrides the auto-derived first-user-message title. */
+    title?: string;
+    pinned?: boolean;
+}
+
+/**
+ * Conversation-list state persisted in data.json next to piModeConfig.
+ * Pure UI metadata — regenerable from the jsonl files themselves (titles fall
+ * back to the first user message), so it never gates access to a session.
+ */
+export interface ConversationsData {
+    meta: Record<string, ConversationMeta>;
+    /** Last conversation the user was in, per backend (restart resume). */
+    lastActive: Partial<Record<AgentBackend, string>>;
+}
+
+/** How much of the agent's process the chat shows while a run is active. */
+export type ChatDisplayMode = 'concise' | 'verbose';
+
+/** UI preferences (global — deliberately not per-backend). */
+export interface UiPrefs {
+    /**
+     * concise (default): one muted status line while running, final result
+     * only — the note-tool framing. verbose: streamed text + tool trace.
+     * Decision-point interaction cards show in BOTH modes.
+     */
+    chatDisplayMode: ChatDisplayMode;
+}
+
 export interface LLMPluginSettings {
     piModeConfig: PiModeConfig;
+    conversations: ConversationsData;
+    uiPrefs: UiPrefs;
 }
 
 export const DEFAULT_SETTINGS: LLMPluginSettings = {
@@ -31,8 +64,36 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
         autoApproveProjectTrust: true,
         maxSessionAgeHours: 24,
         attachCurrentNote: false
+    },
+    conversations: {
+        meta: {},
+        lastActive: {}
+    },
+    uiPrefs: {
+        chatDisplayMode: 'concise'
     }
 };
+
+/**
+ * One conversation (= one session jsonl) as shown in the conversation list.
+ * `sessionId` is the canonical id from the jsonl header line — NOT the prime
+ * filename (prime filenames are their own UUIDs that differ from the header).
+ */
+export interface SessionEntry {
+    sessionId: string;
+    /** Absolute path of the session jsonl. */
+    file: string;
+    fileName: string;
+    mtimeMs: number;
+    size: number;
+    /** Auto-derived title: first user message, whitespace-collapsed, truncated. */
+    autoTitle: string;
+    /** False for spawn-artifact stubs (no user message in the scanned head). */
+    hasUserMessage: boolean;
+    /** Effective display title (custom store title overrides autoTitle). */
+    title: string;
+    pinned: boolean;
+}
 
 export interface ChatMessage {
     id: string;

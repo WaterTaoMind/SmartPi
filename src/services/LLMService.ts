@@ -36,6 +36,21 @@ export class LLMService {
         this.piAgentService.setQueueHandler(cb);
     }
 
+    /** Subscribe to extension widget updates (ctx.ui.setWidget; null clears). */
+    setWidgetHandler(cb: (key: string, lines: string[] | null, placement?: string) => void): void {
+        this.piAgentService.setWidgetHandler(cb);
+    }
+
+    /** Subscribe to extension status updates (ctx.ui.setStatus; null clears). */
+    setStatusHandler(cb: (key: string, text: string | null) => void): void {
+        this.piAgentService.setStatusHandler(cb);
+    }
+
+    /** Subscribe to extension editor pre-fill requests (set_editor_text). */
+    setEditorTextHandler(cb: (text: string) => void): void {
+        this.piAgentService.setEditorTextHandler(cb);
+    }
+
     /** Cancel the in-flight run (queued messages survive and execute after). */
     abortRun(): void {
         this.piAgentService.abortRun();
@@ -44,6 +59,35 @@ export class LLMService {
     /** Start a fresh Pi session (previous session JSONL is kept on disk). */
     async resetConversation(): Promise<void> {
         await this.piAgentService.resetConversation();
+    }
+
+    /**
+     * Switch the agent to another conversation (its session jsonl). Idle
+     * agents rebind in place via switch_session RPC; refuses while a run is
+     * in flight.
+     */
+    async switchToSession(sessionId: string, sessionFile: string): Promise<void> {
+        await this.piAgentService.switchToSession(sessionId, sessionFile);
+    }
+
+    /** Detach from the active conversation without spawning a replacement. */
+    async forgetActiveSession(): Promise<void> {
+        await this.piAgentService.forgetActiveSession();
+    }
+
+    /** Reattach to a persisted conversation on plugin load (no-op if gone). */
+    seedSessionId(sessionId: string): void {
+        this.piAgentService.seedSessionId(sessionId);
+    }
+
+    /** Conversation the agent is bound to (null before the first spawn). */
+    getActiveSessionId(): string | null {
+        return this.piAgentService.getActiveSessionId();
+    }
+
+    /** Jsonl of the active conversation, when known. */
+    getActiveSessionFile(): string | null {
+        return this.piAgentService.getActiveSessionFile();
     }
 
     shutdown(): void {

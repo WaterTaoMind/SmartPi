@@ -1,9 +1,16 @@
 import { ChatMessage, ExtensionUIDialogRequest, ExtensionUIDialogResponse } from '../../core/types';
 import { UserIcon, ChatbotIcon } from '../../constants/icons';
-import { Notice } from 'obsidian';
+import { App, Component, MarkdownRenderer, Notice } from 'obsidian';
 
 /** Sentinel option appended to every select card: opens inline free-text input. */
 const OTHER_OPTION = '✎ Type your own answer…';
+
+/**
+ * What ChatHistory needs from its owning view to use Obsidian's markdown
+ * renderer: the app instance and a Component (LLMView — an ItemView — is
+ * both) that scopes the rendered elements' lifecycle.
+ */
+export type MarkdownHost = Component & { app: App };
 
 export class ChatHistory {
     public container: HTMLElement;
@@ -11,16 +18,18 @@ export class ChatHistory {
     private lastScrollTime = 0;
     private scrollThrottleMs = 100; // Max 10 scrolls per second
     private pendingScroll = false;
+    /** Extension widgets by key (ctx.ui.setWidget) — one card per key. */
+    private extWidgets = new Map<string, HTMLElement>();
 
-    constructor(container: HTMLElement) {
+    constructor(container: HTMLElement, private host: MarkdownHost) {
         this.container = container;
         this.container.addClass('llm-chat-history');
         // Note: workflow save button styles live in styles.css (llm-workflow-save-button)
     }
 
-    addMessage(message: ChatMessage, markdownRenderer?: (content: string) => string) {
+    addMessage(message: ChatMessage) {
         this.messages.push(message);
-        this.renderMessage(message, markdownRenderer || ((content) => content));
+        this.renderMessage(message);
         this.scrollToBottom();
     }
 
@@ -183,21 +192,18 @@ export class ChatHistory {
         this.messages.push(message);
     }
 
-    private renderMessage(message: ChatMessage, markdownRenderer: (content: string) => string) {
+    private renderMessage(message: ChatMessage) {
         // Only apply progress styling to actual progress messages, not regular assistant messages
         const isAssistant = message.type === 'assistant';
-        const messageClasses = isAssistant 
+        const messageClasses = isAssistant
             ? 'llm-chat-message llm-chat-assistant-message'
             : `llm-chat-message llm-chat-${message.type}-message`;
-            
+
         const messageEl = this.container.createDiv({
             cls: messageClasses
         });
 
         const icon = message.type === 'user' ? UserIcon : ChatbotIcon;
-        const content = message.type === 'assistant'
-            ? markdownRenderer(message.content)
-            : message.content;
 
         // Use regular chat text styling for standard messages
         const textClass = 'llm-chat-text';
@@ -205,9 +211,18 @@ export class ChatHistory {
         messageEl.innerHTML = `
             <div class="llm-chat-content">
                 <div class="llm-chat-icon">${icon}</div>
-                <div class="${textClass}">${content}</div>
+                <div class="${textClass}"></div>
             </div>
         `;
+        const textEl = messageEl.querySelector(`.${textClass}`) as HTMLElement;
+        if (isAssistant) {
+            // Assistant content is markdown → Obsidian's own renderer (code
+            // blocks, lists, tables, links, theme typography all inherited).
+            void this.renderMarkdownInto(textEl, message.content);
+        } else {
+            // User content renders verbatim — textContent, never HTML.
+            textEl.textContent = message.content;
+        }
 
         // Add validation indicator if validation was applied
         if (message.type === 'assistant' && message.validationApplied) {
@@ -376,23 +391,23 @@ export class ChatHistory {
 
         // Copy button
         const copyButton = actionContainer.createEl('button', { cls: 'llm-block-action' });
-        copyButton.setAttribute('title', 'Copy to clipboard');
+        copyButton.setAttribute('title', '复制到剪贴板');
         copyButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`;
         copyButton.onclick = () => this.copyToClipboard(message.content, copyButton);
 
         if (message.type === 'assistant') {
-            // Insert button
+            // Insert at cursor
             const insertButton = actionContainer.createEl('button', { cls: 'llm-block-action' });
-            insertButton.setAttribute('title', 'Insert at cursor');
+            insertButton.setAttribute('title', '插入到光标位置');
             insertButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
               <polyline points="8 12 12 12 16 12"></polyline>
             </svg>`;
             insertButton.onclick = () => this.triggerAction('insert', message.content, insertButton);
 
-            // Prepend button
+            // Prepend to note (top)
             const prependButton = actionContainer.createEl('button', { cls: 'llm-block-action' });
-            prependButton.setAttribute('title', 'Prepend to note');
+            prependButton.setAttribute('title', '插入到笔记顶部');
             prependButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
               <polyline points="12 12 12 6"></polyline>
@@ -400,9 +415,9 @@ export class ChatHistory {
             </svg>`;
             prependButton.onclick = () => this.triggerAction('prepend', message.content, prependButton);
 
-            // Append button
+            // Append to note (end)
             const appendButton = actionContainer.createEl('button', { cls: 'llm-block-action' });
-            appendButton.setAttribute('title', 'Append to note');
+            appendButton.setAttribute('title', '插入到笔记结尾');
             appendButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
               <polyline points="12 12 12 18"></polyline>
@@ -527,10 +542,10 @@ export class ChatHistory {
         });
 
         const icon = ChatbotIcon;
-        const content = this.renderMarkdown(initialContent);
         const modeLabel = mode === 'council' ? 'Council' : 'Agent';
 
-        // Store initial raw content for streaming accumulation
+        // Store initial raw content for streaming accumulation. Initial text
+        // shows verbatim; markdown rendering is deferred until finalization.
         messageEl.dataset.rawContent = initialContent;
 
         // Run cards (agent/council) get a labeled header; chat streaming is a
@@ -545,9 +560,15 @@ export class ChatHistory {
             ${headerHtml}
             <div class="llm-chat-content">
                 <div class="llm-chat-icon">${icon}</div>
-                <div class="llm-chat-text llm-progress-text">${content}</div>
+                <div class="llm-chat-text llm-progress-text"></div>
             </div>
         `;
+        // Initial text verbatim (no HTML interpretation); markdown rendering
+        // is deferred to finalization.
+        const textEl = messageEl.querySelector('.llm-progress-text') as HTMLElement;
+        if (initialContent) {
+            textEl.textContent = initialContent;
+        }
 
         this.scrollToBottom();
         return messageEl;
@@ -585,15 +606,52 @@ export class ChatHistory {
     appendToolCall(messageEl: HTMLElement, toolName: string, isError: boolean, result?: string): void {
         const textEl = messageEl.querySelector('.llm-progress-text');
         if (!textEl) return;
+        this.makeToolEntry(textEl as HTMLElement, toolName, isError, result);
+        this.throttledScrollToBottom();
+    }
 
-        const entry = textEl.createDiv({ cls: 'llm-tool-entry' + (isError ? ' llm-tool-error' : '') });
-
+    /** One tool-trace line (shared by live run cards and replayed turns). */
+    private makeToolEntry(parent: HTMLElement, toolName: string, isError: boolean, result?: string): HTMLElement {
+        const entry = parent.createDiv({ cls: 'llm-tool-entry' + (isError ? ' llm-tool-error' : '') });
         const icon = isError ? '✗' : '✓';
         const summary = result ? result.substring(0, 120) + (result.length > 120 ? '...' : '') : '';
-        entry.innerHTML = `<span class="llm-tool-icon">${icon}</span><span class="llm-tool-name">${toolName}</span>` +
+        entry.innerHTML = `<span class="llm-tool-icon">${icon}</span><span class="llm-tool-name">${this.escapeHtml(toolName)}</span>` +
             (summary ? `<span class="llm-tool-result">${this.escapeHtml(summary)}</span>` : '');
+        return entry;
+    }
 
-        this.throttledScrollToBottom();
+    /**
+     * Render a replayed (read-only) assistant turn from a session jsonl:
+     * tool-trace lines above the markdown-rendered reply, mirroring the live
+     * run-card layout — plus the same copy/insert action buttons a live
+     * message gets, so replayed results are as usable as fresh ones. The
+     * turn is recorded silently (addMessageSilent) by the caller when
+     * transcript export should include it.
+     */
+    public addReplayedAssistantTurn(text: string, tools: string[], timestamp: Date): HTMLElement {
+        const messageEl = this.container.createDiv({
+            cls: 'llm-chat-message llm-chat-assistant-message'
+        });
+        messageEl.innerHTML = `
+            <div class="llm-chat-content">
+                <div class="llm-chat-icon">${ChatbotIcon}</div>
+                <div class="llm-chat-text"></div>
+            </div>
+        `;
+        const textEl = messageEl.querySelector('.llm-chat-text') as HTMLElement;
+        for (const tool of tools) {
+            this.makeToolEntry(textEl, tool, false);
+        }
+        if (text) {
+            const bodyEl = textEl.createDiv();
+            void this.renderMarkdownInto(bodyEl, text);
+            this.addActionButtonsToMessage(messageEl, text);
+        } else if (tools.length > 0) {
+            const note = textEl.createDiv({ cls: 'llm-replayed-tools-only' });
+            note.setText('（此轮只有工具调用，无文字回复）');
+        }
+        this.scrollToBottom();
+        return messageEl;
     }
 
     private escapeHtml(s: string): string {
@@ -610,10 +668,9 @@ export class ChatHistory {
         
         // Create embedded final result section within the progress text
         const finalResultSection = textEl.createDiv({ cls: 'llm-final-result-section' });
-        finalResultSection.innerHTML = `
-            <div class="llm-final-result-header">Final Result</div>
-            <div class="llm-final-result-content">${this.renderMarkdown(finalResult)}</div>
-        `;
+        finalResultSection.createDiv({ cls: 'llm-final-result-header', text: 'Final Result' });
+        const finalResultContent = finalResultSection.createDiv({ cls: 'llm-final-result-content' });
+        void this.renderMarkdownInto(finalResultContent, finalResult);
         
         // Add images if present
         if (images && images.length > 0) {
@@ -651,10 +708,9 @@ export class ChatHistory {
 
         // SECTION 1: Final Answer Section (embedded, similar to agent mode)
         const finalResultSection = textEl.createDiv({ cls: 'llm-final-result-section' });
-        finalResultSection.innerHTML = `
-            <div class="llm-final-result-header">Final Synthesized Answer</div>
-            <div class="llm-final-result-content">${this.renderMarkdown(finalAnswer)}</div>
-        `;
+        finalResultSection.createDiv({ cls: 'llm-final-result-header', text: 'Final Synthesized Answer' });
+        const finalResultContent = finalResultSection.createDiv({ cls: 'llm-final-result-content' });
+        void this.renderMarkdownInto(finalResultContent, finalAnswer);
 
         // Action buttons for final answer only
         const finalResultActions = finalResultSection.createDiv({ cls: 'llm-message-actions' });
@@ -685,24 +741,25 @@ export class ChatHistory {
      * Create standard action buttons exactly like chat mode
      */
     private createStandardActionButtons(container: HTMLElement, content: string, contentType: string): void {
+        const what = contentType === 'message' ? '' : `（${contentType}）`;
         // Copy button
         const copyButton = container.createEl('button', { cls: 'llm-block-action' });
-        copyButton.setAttribute('title', `Copy ${contentType} to clipboard`);
+        copyButton.setAttribute('title', `复制${what}到剪贴板`);
         copyButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`;
         copyButton.onclick = () => this.copyToClipboard(content, copyButton);
 
-        // Insert button
+        // Insert at cursor
         const insertButton = container.createEl('button', { cls: 'llm-block-action' });
-        insertButton.setAttribute('title', `Insert ${contentType} at cursor`);
+        insertButton.setAttribute('title', `插入${what}到光标位置`);
         insertButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
           <polyline points="8 12 12 12 16 12"></polyline>
         </svg>`;
         insertButton.onclick = () => this.triggerAction('insert', content, insertButton);
 
-        // Prepend button
+        // Prepend to note (top)
         const prependButton = container.createEl('button', { cls: 'llm-block-action' });
-        prependButton.setAttribute('title', `Prepend ${contentType} to note`);
+        prependButton.setAttribute('title', `插入${what}到笔记顶部`);
         prependButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
           <polyline points="12 12 12 6"></polyline>
@@ -710,9 +767,9 @@ export class ChatHistory {
         </svg>`;
         prependButton.onclick = () => this.triggerAction('prepend', content, prependButton);
 
-        // Append button
+        // Append to note (end)
         const appendButton = container.createEl('button', { cls: 'llm-block-action' });
-        appendButton.setAttribute('title', `Append ${contentType} to note`);
+        appendButton.setAttribute('title', `插入${what}到笔记结尾`);
         appendButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"></path>
           <polyline points="12 12 12 18"></polyline>
@@ -919,20 +976,100 @@ export class ChatHistory {
     }
 
     /**
-     * Simple markdown rendering for progress messages
+     * Render markdown into an element via Obsidian's own renderer — code
+     * blocks with syntax highlighting, lists, tables, links and the user's
+     * theme typography come for free (replacing the old 4-regex mini
+     * renderer, which had none of those). Clears the element first; on
+     * renderer failure degrades to verbatim text.
      */
-    public renderMarkdown(content: string): string {
-        return content
-            .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
-            .replace(/\*(.*?)\*/g, '<em>$1</em>')
-            .replace(/`(.*?)`/g, '<code>$1</code>')
-            .replace(/\n/g, '<br>')
-            .replace(/<details><summary>(.*?)<\/summary>\n\n(.*?)\n<\/details>/gs, 
-                '<details><summary>$1</summary><div style="margin-top: 8px;">$2</div></details>');
+    public renderMarkdownInto(el: HTMLElement, content: string): Promise<void> {
+        el.empty();
+        el.addClass('markdown-rendered');
+        if (!content) return Promise.resolve();
+        return MarkdownRenderer.render(this.host.app, content, el, '', this.host)
+            .catch((e) => {
+                console.error('SmartPi markdown render failed:', e);
+                el.textContent = content;
+            });
+    }
+
+    /**
+     * Concise mode: single muted status line inside the run card, updated in
+     * place ("⚙ search_vault（第 3 个工具）…" / "✍ 正在生成回复…") so a long
+     * run never looks dead without flooding the chat with process output.
+     * Cleared automatically at finalization (finalizeRunCard empties the
+     * text element).
+     */
+    public updateRunStatus(messageEl: HTMLElement, text: string): void {
+        const textEl = messageEl.querySelector('.llm-progress-text');
+        if (!textEl) return;
+        let status = textEl.querySelector('.llm-run-status-line') as HTMLElement | null;
+        if (!status) {
+            status = (textEl as HTMLElement).createDiv({ cls: 'llm-run-status-line' });
+        }
+        status.setText(text);
+        this.throttledScrollToBottom();
+    }
+
+    /**
+     * Finalize a streaming run card: render the final reply with the
+     * markdown renderer while KEEPING the tool-trace lines collected during
+     * the run (they render above the final text, matching live order).
+     */
+    public async finalizeRunCard(messageEl: HTMLElement, finalText: string): Promise<void> {
+        messageEl.removeClass('llm-progress-message');
+        const textEl = messageEl.querySelector('.llm-progress-text') as HTMLElement | null;
+        if (!textEl) return;
+        const toolEls = Array.from(textEl.querySelectorAll('.llm-tool-entry')) as HTMLElement[];
+        for (const t of toolEls) t.detach();
+        await this.renderMarkdownInto(textEl, finalText);
+        // Tool trace belongs above the final prose (tools ran before it).
+        const firstChild = textEl.firstChild;
+        for (const t of toolEls) {
+            textEl.insertBefore(t, firstChild);
+        }
+    }
+
+    /**
+     * Extension widget card (ctx.ui.setWidget → extension_ui_request).
+     * Mirrors the TUI semantics for the Obsidian host:
+     * - one card per widget key; a re-set with the same key replaces the
+     *   card's content in place (the TUI's "常驻、被替换" widget model);
+     * - an update moves the card to the end of the chat so the newest widget
+     *   state always sits under the latest turn;
+     * - lines === null (setWidget(key, undefined)) removes the card.
+     * First line renders as the main text, the rest as muted meta lines.
+     */
+    public upsertExtWidget(key: string, lines: string[] | null): void {
+        if (!lines || lines.length === 0) {
+            const existing = this.extWidgets.get(key);
+            if (existing) {
+                existing.detach();
+                this.extWidgets.delete(key);
+            }
+            return;
+        }
+        const existing = this.extWidgets.get(key);
+        const el = existing ?? this.container.createDiv({ cls: 'llm-ext-widget' });
+        if (!existing) {
+            el.setAttribute('data-widget-key', key);
+            this.extWidgets.set(key, el);
+        }
+        el.empty();
+        lines.forEach((line, i) => {
+            el.createDiv({
+                cls: i === 0 ? 'llm-ext-widget-main' : 'llm-ext-widget-meta',
+                text: line
+            });
+        });
+        // Re-attaching moves the node: newest widget state stays at the bottom.
+        this.container.appendChild(el);
+        this.scrollToBottom();
     }
 
     clear() {
         this.messages = [];
+        this.extWidgets.clear();
         this.container.empty();
     }
 
