@@ -1,5 +1,5 @@
 import { App } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, QueueState, AgentCommand } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, QueueState, AgentCommand, AgentModelInfo, AgentThinkingLevel } from '../core/types';
 import { PiAgentService } from './PiAgentService';
 
 /**
@@ -58,6 +58,29 @@ export class LLMService {
      */
     async getAgentCommands(): Promise<AgentCommand[]> {
         return this.piAgentService.getAgentCommands();
+    }
+
+    /** Live model catalog (get_available_models RPC); empty when unavailable. */
+    async getAvailableModels(): Promise<AgentModelInfo[]> {
+        return this.piAgentService.getAvailableModels();
+    }
+
+    /**
+     * Switch the live agent to another model (no respawn). Caller persists
+     * provider/model afterwards so respawns keep the choice.
+     */
+    async setAgentModel(provider: string, modelId: string): Promise<void> {
+        return this.piAgentService.setModelLive(provider, modelId);
+    }
+
+    /** Thinking tiers the current model accepts. */
+    async getThinkingLevels(): Promise<AgentThinkingLevel[]> {
+        return this.piAgentService.getThinkingLevels();
+    }
+
+    /** Set the thinking tier for the current model. */
+    async setAgentThinkingLevel(level: AgentThinkingLevel): Promise<void> {
+        return this.piAgentService.setThinkingLevel(level);
     }
 
     /** Cancel the in-flight run (queued messages survive and execute after). */

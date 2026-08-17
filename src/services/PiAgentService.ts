@@ -1,7 +1,7 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as readline from 'readline';
 import { App, MarkdownView } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState, AgentCommand } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState, AgentCommand, AgentModelInfo, AgentThinkingLevel } from '../core/types';
 import { logger } from '../utils/smartLogger';
 import { PathResolver } from '../utils/pathUtils';
 import { SessionIndex } from '../sessions/SessionIndex';
@@ -51,6 +51,16 @@ const PRIME_SETTLE_CANCEL_EVENTS = new Set([
     'tool_execution_start',
     'compaction_start',
 ]);
+
+/**
+ * Strip ANSI escape sequences (SGR colors etc.). Extensions style widget
+ * lines with pi's TUI theme (ANSI codes) - rendering instructions in a
+ * terminal, garbled literals in an HTML host. The RPC payload carries them
+ * verbatim, so the host normalizes them out here (widget + status paths).
+ */
+function stripAnsi(s: string): string {
+    return s.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
+}
 
 /**
  * PiAgentService - Drives a Pi coding agent subprocess via RPC mode.
@@ -188,12 +198,26 @@ export class PiAgentService {
         this.piConfig = settings.piModeConfig;
         if (this.process) {
             const backendChanged = oldBackend !== this.piConfig.agentBackend;
+            // A live set_model already moved the process onto the new model;
+            // spawnedProvider/spawnedModel are updated by setModelLive so a
+            // pure settings-persist (same values) does NOT kill the process.
             const configChanged = this.spawnedProvider !== this.piConfig.provider
                 || this.spawnedModel !== this.piConfig.model;
             if (backendChanged || configChanged || this.isSessionStale()) {
                 this.shutdown();
             }
         }
+    }
+
+    /**
+     * Switch the live process AND remember the choice as the spawn config,
+     * so a later updateSettings/persist with the same values is a no-op
+     * instead of a shutdown.
+     */
+    async setModelLive(provider: string, modelId: string): Promise<void> {
+        await this.setModel(provider, modelId);
+        this.spawnedProvider = provider;
+        this.spawnedModel = modelId;
     }
 
     /**
@@ -1139,13 +1163,13 @@ export class PiAgentService {
                 } else if (method === 'setWidget') {
                     if (this.onWidgetUpdate && typeof event.widgetKey === 'string') {
                         const lines = Array.isArray(event.widgetLines)
-                            ? event.widgetLines.map((l: unknown) => String(l))
+                            ? event.widgetLines.map((l: unknown) => stripAnsi(String(l)))
                             : null;
                         this.onWidgetUpdate(event.widgetKey, lines, event.widgetPlacement);
                     }
                 } else if (method === 'setStatus') {
                     if (this.onStatusUpdate && typeof event.statusKey === 'string') {
-                        const text = typeof event.statusText === 'string' ? event.statusText : null;
+                        const text = typeof event.statusText === 'string' ? stripAnsi(event.statusText) : null;
                         this.onStatusUpdate(event.statusKey, text);
                     }
                 } else if (method === 'set_editor_text') {
@@ -1455,6 +1479,72 @@ export class PiAgentService {
         } catch (e) {
             logger.warn('⚠️', `get_commands failed: ${e}`);
             return [];
+        }
+    }
+
+    /**
+     * The live model catalog (get_available_models RPC) - includes models
+     * registered at runtime by extensions (e.g. the omniroute gateway via
+     * obsidian-vault), not just built-in providers. Empty when the agent
+     * is unavailable or exposes no models (prime without provider auth).
+     */
+    async getAvailableModels(): Promise<AgentModelInfo[]> {
+        try {
+            await this.ensureProcess();
+            const response = await this.sendCommand({ type: 'get_available_models' }, 10000);
+            const models = response.data?.models;
+            if (!Array.isArray(models)) return [];
+            return models
+                .filter((m: any) => m && typeof m.id === 'string' && typeof m.provider === 'string')
+                .map((m: any) => ({
+                    provider: m.provider,
+                    id: m.id,
+                    name: typeof m.name === 'string' ? m.name : undefined,
+                    contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : undefined,
+                    reasoning: m.reasoning === true,
+                }));
+        } catch (e) {
+            logger.warn('⚠️', `get_available_models failed: ${e}`);
+            return [];
+        }
+    }
+
+    /**
+     * Switch the LIVE agent to another model (set_model RPC) - no respawn,
+     * takes effect on the next turn. The caller persists provider/model in
+     * settings so a respawn keeps the choice (pi re-reads them from spawn
+     * args; prime ignores our model flags entirely).
+     */
+    async setModel(provider: string, modelId: string): Promise<void> {
+        // set_model must precede any run; the busy guard is the caller's job.
+        const response = await this.sendCommand(
+            { type: 'set_model', provider, modelId }, 15000);
+        if (!response.success) {
+            throw new Error(response.error || 'set_model failed');
+        }
+        logger.info('🔄', `Agent model switched: ${provider}/${modelId}`);
+    }
+
+    /** Thinking/effort tiers the current model accepts (off-only for non-reasoning models). */
+    async getThinkingLevels(): Promise<AgentThinkingLevel[]> {
+        try {
+            const response = await this.sendCommand({ type: 'get_available_thinking_levels' }, 10000);
+            const levels = response.data?.levels;
+            if (!Array.isArray(levels)) return ['off'];
+            return levels.filter((l: any): l is AgentThinkingLevel =>
+                ['off', 'minimal', 'low', 'medium', 'high'].includes(l));
+        } catch (e) {
+            logger.warn('⚠️', `get_available_thinking_levels failed: ${e}`);
+            return ['off'];
+        }
+    }
+
+    /** Set the thinking/effort tier for the current model (set_thinking_level RPC). */
+    async setThinkingLevel(level: AgentThinkingLevel): Promise<void> {
+        const response = await this.sendCommand(
+            { type: 'set_thinking_level', level }, 10000);
+        if (!response.success) {
+            throw new Error(response.error || 'set_thinking_level failed');
         }
     }
 

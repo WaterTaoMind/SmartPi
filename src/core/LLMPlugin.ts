@@ -54,6 +54,12 @@ export class LLMPlugin extends Plugin {
             name: '运行 agent 命令…',
             callback: () => this.openCommandPicker(),
         });
+        // Model switcher (set_model RPC): live switch, no respawn.
+        this.addCommand({
+            id: 'switch-model',
+            name: '切换模型…',
+            callback: () => this.openModelPicker(),
+        });
         this.addCommand({
             id: 'new-session',
             name: 'SmartPi: New session (clear conversation context)',
@@ -141,6 +147,18 @@ export class LLMPlugin extends Plugin {
         }
         if (view instanceof LLMView) {
             await view.openCommandPicker();
+        }
+    }
+
+    /** Open the model switcher (same reveal-not-recreate pattern). */
+    private async openModelPicker() {
+        let view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+        if (!(view instanceof LLMView)) {
+            await this.activateView();
+            view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+        }
+        if (view instanceof LLMView) {
+            await view.openModelPicker();
         }
     }
 

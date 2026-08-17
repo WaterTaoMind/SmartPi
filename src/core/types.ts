@@ -147,6 +147,20 @@ export interface AgentCommand {
     source: 'extension' | 'prompt' | 'skill';
 }
 
+/** One model in the agent's live catalog (get_available_models RPC). */
+export interface AgentModelInfo {
+    provider: string;
+    id: string;
+    /** Human-readable display name, when the agent reports one. */
+    name?: string;
+    contextWindow?: number;
+    /** True when the model supports thinking/effort tiers. */
+    reasoning?: boolean;
+}
+
+/** Thinking/effort tiers the CURRENT model accepts (get_available_thinking_levels). */
+export type AgentThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high';
+
 /** Mirror of Pi's pending steer/follow-up queues (driven by queue_update events). */
 export interface QueueState {
     steering: string[];

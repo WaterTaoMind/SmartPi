@@ -2223,3 +2223,26 @@ body {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+/* Model picker (set_model bridge): same density as the command picker */
+.llm-model-picker-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 0;
+}
+
+.llm-model-picker-name {
+  font-size: var(--font-ui-medium);
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+}
+
+.llm-model-picker-current {
+  color: var(--interactive-accent);
+}
+
+.llm-model-picker-desc {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+}

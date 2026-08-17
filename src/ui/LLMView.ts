@@ -7,6 +7,8 @@ import { InputArea } from './components/InputArea';
 import { ConversationPanel, RenameConversationModal, DeleteConversationModal } from './ConversationPanel';
 import { ConversationPickerModal } from './ConversationPickerModal';
 import { CommandPickerModal } from './CommandPickerModal';
+import { ModelPickerModal, ThinkingLevelPickerModal, noticeModelSwitched } from './ModelPickerModal';
+import { AgentModelInfo, AgentThinkingLevel } from '../core/types';
 import { SessionIndex } from '../sessions/SessionIndex';
 import * as fs from 'fs';
 
@@ -321,6 +323,71 @@ public async openCommandPicker(): Promise<void> {
 }
 
 /**
+ * Model switcher over the agent's live catalog (set_model RPC - no
+ * respawn, effective on the next turn). The choice is persisted to
+ * piModeConfig so respawns keep it. Reasoning models get a thinking-tier
+ * follow-up; non-reasoning ones skip it. Busy-guarded: mid-run switches
+ * would make the run's provider state ambiguous.
+ */
+public async openModelPicker(): Promise<void> {
+    if (this.llmService.isBusy()) {
+        new Notice('Agent 正在处理，完成后再切换模型');
+        return;
+    }
+    if (this.backend() === 'prime') {
+        // Prime has no omniroute provider auth (its model catalog is empty
+        // via our gateway) - set_model there can only fail. Settings-tab
+        // respawn remains the prime path.
+        new Notice('prime 后端暂不支持在线切换模型，请在设置页修改');
+        return;
+    }
+    const connecting = new Notice('正在连接 agent…', 0);
+    let models: AgentModelInfo[];
+    try {
+        models = await this.llmService.getAvailableModels();
+    } catch (e) {
+        connecting.hide();
+        new Notice('获取模型列表失败：' + (e instanceof Error ? e.message : String(e)));
+        return;
+    }
+    connecting.hide();
+    if (models.length === 0) {
+        new Notice('模型目录为空（agent 未启动或未注册 provider）');
+        return;
+    }
+    const cfg = this.plugin.settings.piModeConfig;
+    new ModelPickerModal(this.app, models, cfg.provider, cfg.model, async (m) => {
+        try {
+            await this.llmService.setAgentModel(m.provider, m.id);
+            cfg.provider = m.provider;
+            cfg.model = m.id;
+            await this.plugin.saveSettings();
+            noticeModelSwitched(m);
+            this.offerThinkingLevel(m);
+        } catch (e) {
+            new Notice('切换模型失败：' + (e instanceof Error ? e.message : String(e)));
+        }
+    }).open();
+}
+
+/** After switching to a reasoning model, offer its thinking tiers. */
+private offerThinkingLevel(m: AgentModelInfo): void {
+    if (!m.reasoning) return;
+    this.llmService.getThinkingLevels().then((levels) => {
+        const choices = levels.filter((l) => l !== 'off');
+        if (choices.length === 0) return;
+        new ThinkingLevelPickerModal(this.app, levels, async (level) => {
+            try {
+                await this.llmService.setAgentThinkingLevel(level);
+                new Notice(`思考强度已设为 ${level}`);
+            } catch (e) {
+                new Notice('设置思考强度失败：' + (e instanceof Error ? e.message : String(e)));
+            }
+        }).open();
+    }).catch(() => { /* tiers unavailable - skip silently */ });
+}
+
+/**
  * Continue another conversation: rebind the agent (switch_session RPC on a
  * live idle process, flags for the next spawn otherwise), point the UI at
  * it and replay its tail. Blocked while a run is in flight — a run belongs
@@ -423,6 +490,13 @@ private deleteConversation(entry: SessionEntry): void {
      * overwrites them).
      */
     private async enqueueMessage(prompt: string, behavior: 'steer' | 'followUp') {
+        // pi's steer/follow_up refuse slash extension commands (they cannot
+        // be queued - protocol); catch that BEFORE painting a queued bubble
+        // so the user is not told "已排队" for a message that gets dropped.
+        if (prompt.startsWith('/')) {
+            new Notice('扩展命令不能排队，请在 agent 空闲时发送');
+            return;
+        }
         const marker = behavior === 'followUp' ? '📌 排队' : '⚡ 插话';
         this.chatHistory.addMessage({
             id: `user-${Date.now()}`,
@@ -444,9 +518,12 @@ private deleteConversation(entry: SessionEntry): void {
             // one that triggers a decision point mid-run.
             onDialogRequest: async (req) => this.handleDialogRequest(req),
             onNotify: (req) => this.handleNotify(req),
-        }).catch(() => {
-            // The run's own promise (startNewRun) surfaces failures; a queued
-            // message that outlives it settles silently into the run result.
+        }).catch((e) => {
+            // A queued message CAN fail on its own (process death, queue
+            // refusal) - surface it instead of silently dropping the text
+            // the user already saw painted as queued.
+            const msg = e instanceof Error ? e.message : String(e);
+            new Notice('排队消息发送失败：' + msg);
         });
     }
 
