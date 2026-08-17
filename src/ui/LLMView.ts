@@ -301,7 +301,15 @@ public openConversationPicker(): void {
  * protocol is needed on our side.
  */
 public async openCommandPicker(): Promise<void> {
-    const commands = await this.llmService.getAgentCommands();
+    // Prime daemon cold start can take minutes on first spawn - tell the
+    // user why the palette action seems unresponsive instead of silence.
+    const connecting = new Notice('正在连接 agent…', 0);
+    let commands: import('../core/types').AgentCommand[];
+    try {
+        commands = await this.llmService.getAgentCommands();
+    } finally {
+        connecting.hide();
+    }
     if (commands.length === 0) {
         new Notice('Agent 命令不可用（agent 未启动或无已注册命令）');
         return;
