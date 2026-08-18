@@ -2,8 +2,13 @@ import { ChatMessage, ExtensionUIDialogRequest, ExtensionUIDialogResponse } from
 import { UserIcon, ChatbotIcon } from '../../constants/icons';
 import { App, Component, MarkdownRenderer, Notice } from 'obsidian';
 
-/** Sentinel option appended to every select card: opens inline free-text input. */
-const OTHER_OPTION = '✎ Type your own answer…';
+/**
+ * No host-side "type your own answer" sentinel on select cards: the RPC dialog
+ * contract sends the plain option list to the extension, and a value outside
+ * that list is indistinguishable from a dismissal (rpiv's walker cancels the
+ * whole questionnaire on it). Extensions that want free text append their own
+ * "Type something." option and follow up with an input dialog.
+ */
 
 /**
  * What ChatHistory needs from its owning view to use Obsidian's markdown
@@ -91,21 +96,17 @@ export class ChatHistory {
 
         const controlsEl = card.createDiv({ cls: 'llm-interaction-controls' });
 
-        // --- Select: option buttons + free-text slot ---
+        // --- Select: option buttons (plain list - see note above the removed
+        // free-text sentinel; extensions own the "Type something" escape) ---
         if (request.method === 'select') {
-            const options = [...(request.options || []), OTHER_OPTION];
-            options.forEach((option, idx) => {
+            const options = [...(request.options || [])];
+            options.forEach((option) => {
                 const btn = controlsEl.createEl('button', {
                     text: option,
-                    cls: 'llm-interaction-option' + (idx === options.length - 1 ? ' llm-interaction-other' : ''),
+                    cls: 'llm-interaction-option',
                 });
-                btn.addEventListener('click', async () => {
-                    if (option === OTHER_OPTION) {
-                        const answer = await this.promptFreeText(card, request.title || 'Your answer');
-                        if (answer !== null) finish({ value: answer });
-                    } else {
-                        finish({ value: option });
-                    }
+                btn.addEventListener('click', () => {
+                    finish({ value: option });
                 });
             });
         }
@@ -148,35 +149,6 @@ export class ChatHistory {
         card.addClass('llm-interaction-pending');
         this.scrollToBottom();
         return { element: card, promise };
-    }
-
-    /** Open an inline free-text input inside an existing select card. */
-    private promptFreeText(card: HTMLElement, title?: string, placeholder?: string): Promise<string | null> {
-        return new Promise((resolve) => {
-            const controlsEl = card.querySelector('.llm-interaction-controls') as HTMLElement;
-            if (!controlsEl) return resolve(null);
-            // Replace the option buttons with a text field + submit
-            controlsEl.empty();
-
-            const wrap = controlsEl.createDiv({ cls: 'llm-interaction-free-text' });
-            if (title) wrap.createEl('div', { text: title, cls: 'llm-interaction-title' });
-            const input = wrap.createEl('input', {
-                cls: 'llm-interaction-input',
-                attr: { placeholder: placeholder || 'Type your answer…' },
-            });
-            input.focus();
-            const submitBtn = wrap.createEl('button', { text: 'Submit', cls: 'llm-interaction-btn mod-cta' });
-            const done = (value: string) => { resolve(value); };
-            const submit = () => done((input as HTMLInputElement).value || '');
-            submitBtn.addEventListener('click', submit);
-            input.addEventListener('keydown', (e) => {
-                if (e.key === 'Enter') {
-                    e.preventDefault();
-                    submit();
-                }
-            });
-            controlsEl.appendChild(wrap);
-        });
     }
 
     private formatAnswer(method: string, response: ExtensionUIDialogResponse): string {

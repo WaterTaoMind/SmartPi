@@ -410,6 +410,9 @@ body {
   color: var(--text-normal);
   margin-bottom: 8px;
   line-height: 1.5;
+  /* Extensions fold option lists / previews into select & input titles with
+     newlines (rpiv ask_user_question walker); preserve that layout. */
+  white-space: pre-wrap;
 }
 
 .llm-interaction-message {
@@ -417,6 +420,7 @@ body {
   color: var(--text-muted);
   margin-bottom: 8px;
   line-height: 1.5;
+  white-space: pre-wrap;
 }
 
 .llm-interaction-controls {
@@ -455,11 +459,6 @@ body {
 .llm-interaction-option.mod-cta:hover,
 .llm-interaction-btn.mod-cta:hover {
   background: var(--interactive-accent-hover, var(--interactive-accent));
-}
-
-.llm-interaction-other {
-  border-style: dashed;
-  color: var(--text-accent);
 }
 
 .llm-interaction-input {
@@ -501,19 +500,6 @@ body {
 .llm-interaction-card.llm-interaction-done .llm-interaction-dismiss {
   opacity: 0.55;
   pointer-events: none;
-}
-
-.llm-interaction-free-text {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  width: 100%;
-}
-
-.llm-interaction-free-text .llm-interaction-title {
-  width: 100%;
-  margin-bottom: 0;
 }
 
 .llm-interaction-card.llm-interaction-done::after {
