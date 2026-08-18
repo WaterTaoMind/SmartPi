@@ -9,7 +9,7 @@ export interface PiModeConfig {
     provider: string;                      // LLM provider for Pi (e.g., "omniroute")
     model: string;                         // Model ID for Pi (provider-specific format)
     sessionDir: string;                    // Session storage dir (default "<vault>/.pi-sessions")
-    extensionsDir: string;                 // Pi extensions dir (default global ~/.pi/agent/extensions)
+    extensionsDir: string;                 // Explicit extension override (-e); empty = rely on vault project-scope discovery (.pi/extensions/)
     autoApproveProjectTrust: boolean;      // Auto-approve project trust for .pi/ resources
     maxSessionAgeHours: number;            // Max hours to keep a Pi session alive (default 24)
     attachCurrentNote: boolean;            // Explicitly attach open note (+selection) as context (default false)
@@ -158,8 +158,13 @@ export interface AgentModelInfo {
     reasoning?: boolean;
 }
 
-/** Thinking/effort tiers the CURRENT model accepts (get_available_thinking_levels). */
-export type AgentThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high';
+/**
+ * Thinking/effort tiers the CURRENT model accepts (get_available_thinking_levels).
+ * Mirrors pi's EXTENDED_THINKING_LEVELS verbatim — do NOT trim this list: oc
+ * free tier exposes up to xhigh, built-in deepseek exposes max. Filtering here
+ * was a bug (2026-08-18): max/xhigh were dropped, so deepseek showed no max.
+ */
+export type AgentThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 /** Mirror of Pi's pending steer/follow-up queues (driven by queue_update events). */
 export interface QueueState {

@@ -586,14 +586,13 @@ private deleteConversation(entry: SessionEntry): void {
                 },
                 onDialogRequest: async (req) => this.handleDialogRequest(req),
                 onNotify: (req) => this.handleNotify(req),
-                // Settled completion notification: pi is driven by the
-                // obsidian-vault extension (agent_settled -> ctx.ui.notify).
-                // Prime-agent has no agent_settled (agent_end is per-internal-
-                // run), so the plugin notifies at its own deferred settle point
-                // — the single moment the whole run is truly done.
-                onSettled: (this.plugin.settings.piModeConfig.agentBackend || 'pi') === 'prime'
-                    ? () => this.showOsNotification('SmartPi', 'Agent finished — ready for review')
-                    : undefined,
+                // Completion notification is NOT fired from onSettled: the
+                // settle event arrives while the run card is still being
+                // finalized (and final-summary's widget is set by then), so a
+                // notify here claims "finished" while the UI still shows
+                // "working". Both backends notify after finalizeRunCard below
+                // (2026-08-18: moved out of the extension for the same reason —
+                // extension hooks run BEFORE agent_settled reaches the client).
             };
 
             const response = await this.llmService.sendRequest(request);
@@ -612,6 +611,12 @@ private deleteConversation(entry: SessionEntry): void {
             // tool-trace lines preserved above the final text, action buttons.
             await this.chatHistory.finalizeRunCard(streamingEl, finalText);
             this.chatHistory.addActionButtonsToMessage(streamingEl, finalText);
+
+            // Completion notification, AFTER the UI is truly done: the run card
+            // is finalized and any extension widget (final-summary's card) has
+            // been set. Notifying earlier (onSettled / extension hook) claimed
+            // "finished" while the UI still showed "working" (2026-08-18).
+            this.showOsNotification('SmartPi', 'Agent finished — ready for review');
 
             // Run completed in this conversation → persist it as the one the
             // user is in (restart resume + list highlighting).

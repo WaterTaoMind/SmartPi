@@ -463,10 +463,15 @@ export class PiAgentService {
             );
         }
 
-        // Add extension if configured
-        const extPath = this.resolveExtensionPath();
-        if (extPath && fs.existsSync(extPath)) {
-            args.push('-e', extPath);
+        // Explicit extension override (-e) is OPT-IN only: the obsidian-vault
+        // extension now lives in the vault's project scope (.pi/extensions/ and
+        // .prime/agent/extensions/), auto-discovered when pi runs with the vault
+        // as cwd (governance 2026-08-18: global placement polluted every pi run).
+        // A configured extensionsDir still wins (explicit user choice); the
+        // default empty value relies on project-scope discovery.
+        const extDir = this.resolveConfiguredExtensionDir();
+        if (extDir) {
+            args.push('-e', extDir);
         }
 
         logger.info('🚀', `Starting ${this.isPrime ? 'Prime Agent' : 'Pi'} RPC: ${piPath} ${args.join(' ')}`);
@@ -870,30 +875,14 @@ export class PiAgentService {
     }
 
     /**
-     * Resolve extension path.
-     * Both pi and prime-agent use the same extension API (prime-agent is a
-     * fork of pi), so the obsidian-vault extension works for both.
-     * Prime-agent looks in ~/.prime/agent/extensions by default.
+     * Explicit extension override from settings (extensionsDir). Empty by
+     * default: the obsidian-vault extension is auto-discovered from the
+     * vault's project scope (.pi/extensions/ for pi, .prime/agent/extensions/
+     * for prime-agent) since governance 2026-08-18. No global-path probing
+     * remains - global placement polluted every pi run outside the vault.
      */
-    private resolveExtensionPath(): string | null {
-        if (this.piConfig.extensionsDir) {
-            return this.piConfig.extensionsDir;
-        }
-        const home = process.env.HOME || process.env.USERPROFILE || '';
-        // Try backend-specific dir first, fall back to pi's shared location
-        // (the obsidian-vault extension is backend-agnostic).
-        const candidates = this.isPrime
-            ? [
-                path.join(home, '.prime', 'agent', 'extensions', 'obsidian-vault', 'index.ts'),
-                path.join(home, '.pi', 'agent', 'extensions', 'obsidian-vault', 'index.ts'),
-            ]
-            : [
-                path.join(home, '.pi', 'agent', 'extensions', 'obsidian-vault', 'index.ts'),
-            ];
-        for (const p of candidates) {
-            if (fs.existsSync(p)) return p;
-        }
-        return null;
+    private resolveConfiguredExtensionDir(): string | null {
+        return this.piConfig.extensionsDir || null;
     }
 
     /**
@@ -1531,8 +1520,12 @@ export class PiAgentService {
             const response = await this.sendCommand({ type: 'get_available_thinking_levels' }, 10000);
             const levels = response.data?.levels;
             if (!Array.isArray(levels)) return ['off'];
+            // Pass pi's levels through verbatim — extended tiers (xhigh/max)
+            // are real and model-dependent; a fixed allow-list here dropped
+            // them (bug 2026-08-18: deepseek's max never reached the UI).
             return levels.filter((l: any): l is AgentThinkingLevel =>
-                ['off', 'minimal', 'low', 'medium', 'high'].includes(l));
+                typeof l === 'string' &&
+                ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(l));
         } catch (e) {
             logger.warn('⚠️', `get_available_thinking_levels failed: ${e}`);
             return ['off'];
