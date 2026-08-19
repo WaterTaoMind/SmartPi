@@ -68,9 +68,10 @@ export class LLMView extends ItemView {
         const { containerEl } = this;
         containerEl.empty();
         containerEl.addClass('llm-chat-view');
+        this.applyChatFontScale();
         this.createChatInterface(containerEl);
         // Restore the ACTIVE conversation (switch_session history, seeded
-        // last-active, or newest file as before) — never just "newest on
+        // last-active, or newest file as before) - never just "newest on
         // disk", which is wrong once the user can switch conversations.
         const cfg = this.plugin.settings.piModeConfig;
         const file = this.llmService.getActiveSessionFile()
@@ -78,11 +79,23 @@ export class LLMView extends ItemView {
         this.replaySessionFile(file);
     }
 
+    /** Inject the persisted chat font scale as a CSS variable on the view. */
+    public applyChatFontScale(): void {
+        const scale = this.plugin.settings.uiPrefs.chatFontScale ?? 1;
+        this.containerEl.style.setProperty('--llm-font-scale', String(scale));
+    }
+
     private createChatInterface(container: HTMLElement) {
         const chatContainer = container.createDiv({ cls: 'llm-chat-container' });
 
-        const historyContainer = chatContainer.createDiv();
+        // Non-scrolling wrapper anchors the jump-to-latest button.
+        const historyWrap = chatContainer.createDiv({ cls: 'llm-chat-history-wrap' });
+        const historyContainer = historyWrap.createDiv();
         this.chatHistory = new ChatHistory(historyContainer, this);
+        this.chatHistory.onExampleClick = (prompt) => {
+            this.inputArea.setPromptValue(prompt);
+            this.inputArea.focus();
+        };
 
         const inputContainer = chatContainer.createDiv();
         this.inputArea = new InputArea(inputContainer, this.app);
@@ -188,7 +201,7 @@ export class LLMView extends ItemView {
  * any parse/IO failure just leaves the panel empty.
  */
 private replaySessionFile(file: string | null, maxRounds = 20): void {
-    if (!file) return;
+    if (!file) { this.chatHistory.showEmptyState(); return; }
     try {
         const raw = fs.readFileSync(file, 'utf-8');
         type Turn = { role: 'user' | 'assistant'; text: string; tools: string[]; ts: number };
@@ -227,7 +240,7 @@ private replaySessionFile(file: string | null, maxRounds = 20): void {
             }
         }
         const kept = turns.slice(cut);
-        if (kept.length === 0) return;
+        if (kept.length === 0) { this.chatHistory.showEmptyState(); return; }
 
         this.chatHistory.addRestoredDivider(file);
         const showTools = this.displayMode() === 'verbose';
@@ -255,6 +268,7 @@ private replaySessionFile(file: string | null, maxRounds = 20): void {
         }
     } catch {
         // degrade silently: empty panel is the pre-feature behavior
+        this.chatHistory.showEmptyState();
     }
 }
 
@@ -551,9 +565,14 @@ private deleteConversation(entry: SessionEntry): void {
             // Concise mode: process output collapses to ONE status line
             // (tool progress / "generating"), only the final result renders.
             // The full trace keeps flowing into dataset.rawContent-free path
-            // in verbose. Interaction cards are NOT affected — decision
+            // in verbose. Interaction cards are NOT affected - decision
             // points stay visible in both modes.
             const concise = this.displayMode() === 'concise';
+            if (concise) {
+                // Immediate liveness cue: the card never renders as an empty
+                // shell while waiting for the first token or tool call.
+                this.chatHistory.updateRunStatus(streamingEl, '正在思考…');
+            }
             let streamedOnce = false;
             let toolCount = 0;
 
@@ -806,6 +825,7 @@ private async handleDialogRequest(req: any): Promise<any> {
                 // id is only learned after the first prompt).
                 await this.plugin.sessionStore.setLastActive(this.backend(), null);
                 this.chatHistory.clear();
+                this.chatHistory.showEmptyState();
                 this.conversationPanel.refresh();
                 new Notice('🧹 新对话已开始' + (archive ? '（旧对话已存为笔记）' : ''));
             } catch (e) {

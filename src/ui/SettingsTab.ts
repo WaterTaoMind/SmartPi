@@ -103,6 +103,29 @@ export class LLMSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 }));
 
+        // Chat font scale. Base sizes already follow Obsidian's Appearance
+        // font settings - this slider only nudges the chat relative to them.
+        const ui = this.plugin.settings.uiPrefs;
+        const fontSetting = new Setting(containerEl)
+            .setName('Chat Font Scale')
+            .setDesc('Chat text size relative to your Obsidian font settings (85% - 150%). Applies live.');
+        fontSetting.addSlider(slider => slider
+            .setLimits(0.85, 1.5, 0.05)
+            .setValue(ui.chatFontScale ?? 1)
+            .setDynamicTooltip()
+            .onChange(async (value) => {
+                ui.chatFontScale = Math.round(value * 100) / 100;
+                await this.plugin.saveSettings();
+            }));
+        fontSetting.addExtraButton(btn => btn
+            .setIcon('reset')
+            .setTooltip('Reset to 100%')
+            .onClick(async () => {
+                ui.chatFontScale = 1;
+                await this.plugin.saveSettings();
+                this.display();
+            }));
+
         const info = containerEl.createDiv({ cls: 'setting-item-description' });
         info.style.cssText = `
             margin-top: 8px;

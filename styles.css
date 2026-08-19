@@ -16,11 +16,17 @@
   --llm-space: 16px;
   --llm-space-sm: 8px;
 
+  /* Typography
+     Base sizes derive from Obsidian's own font settings (Appearance ->
+     Font size), so the chat tracks the user's global choice. --llm-font-scale
+     (set on the view root by the plugin, default 1) is the per-chat nudge. */
+  --llm-font-scale: 1;
+
   /* Motion */
   --llm-ease: cubic-bezier(0.22, 1, 0.36, 1);
   --llm-dur: 160ms;
 
-  /* Depth — neutral, theme-agnostic shadows */
+  /* Depth - neutral, theme-agnostic shadows */
   --llm-shadow-menu: 0 4px 16px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.08);
 }
 
@@ -76,8 +82,16 @@ body {
    Chat history
    ========================================================================== */
 
-.llm-chat-history {
+/* Non-scrolling wrapper around the chat history: anchors the
+   jump-to-latest button over the scrolling content. */
+.llm-chat-history-wrap {
+  position: relative;
   flex: 1 1 auto;
+  min-height: 0; /* allow the inner scroller to shrink */
+}
+
+.llm-chat-history {
+  height: 100%;
   overflow-y: auto;
   padding: 8px 4px 8px 0;
   scroll-behavior: smooth;
@@ -105,12 +119,113 @@ body {
 }
 
 ::selection {
-  /* Theme-agnostic: swap the accent pair — Obsidian pairs --interactive-accent
+  /* Theme-agnostic: swap the accent pair - Obsidian pairs --interactive-accent
      with --text-on-accent, so selected text inverts the surrounding bubble
-     (accent bg + on-accent fg → on-accent bg + accent fg). Stays high-contrast
+     (accent bg + on-accent fg -> on-accent bg + accent fg). Stays high-contrast
      on user bubbles, assistant text, and any custom theme the user loads. */
   background: var(--text-on-accent);
   color: var(--interactive-accent);
+}
+
+/* --- Jump to latest (appears when the user has scrolled away from the
+       bottom during a run; standard chat-UI affordance) --- */
+.llm-jump-to-latest {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 50%;
+  background: var(--background-primary);
+  color: var(--text-muted);
+  cursor: pointer;
+  box-shadow: var(--llm-shadow-menu);
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+  transition: opacity var(--llm-dur) ease, transform var(--llm-dur) var(--llm-ease),
+              color var(--llm-dur) ease, border-color var(--llm-dur) ease;
+  z-index: 15;
+}
+
+.llm-jump-to-latest.is-visible {
+  opacity: 1;
+  transform: translateY(0);
+  pointer-events: auto;
+}
+
+.llm-jump-to-latest:hover {
+  color: var(--text-normal);
+  border-color: var(--interactive-accent);
+}
+
+.llm-jump-to-latest svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* --- Empty state (new conversation) --- */
+.llm-empty-state {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px;
+  text-align: center;
+  user-select: none;
+  animation: llm-fade-in 240ms ease;
+}
+
+.llm-empty-state-title {
+  font-size: calc(15px * var(--llm-font-scale, 1));
+  font-weight: 650;
+  color: var(--text-normal);
+  margin-bottom: 2px;
+}
+
+.llm-empty-state-sub {
+  font-size: calc(12.5px * var(--llm-font-scale, 1));
+  color: var(--text-muted);
+  line-height: 1.6;
+  margin-bottom: 12px;
+}
+
+.llm-empty-state-examples {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 320px;
+}
+
+.llm-empty-state-chip {
+  width: 100%;
+  padding: 9px 14px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--llm-radius-md);
+  color: var(--text-muted);
+  font-size: calc(12.5px * var(--llm-font-scale, 1));
+  font-family: var(--font-interface);
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+  box-shadow: none;
+  transition: border-color var(--llm-dur) ease, color var(--llm-dur) ease,
+              background var(--llm-dur) ease;
+}
+
+.llm-empty-state-chip:hover {
+  border-color: var(--llm-accent-line);
+  color: var(--text-normal);
+  background: var(--llm-accent-softer);
 }
 
 /* ==========================================================================
@@ -173,7 +288,7 @@ body {
   min-width: 0;
   overflow-wrap: break-word;
   word-wrap: break-word;
-  font-size: 14px;
+  font-size: calc(14px * var(--llm-font-scale, 1));
   line-height: 1.65;
   color: var(--text-normal);
 }
@@ -320,7 +435,7 @@ body {
   border-radius: var(--llm-radius-lg);
   border-bottom-right-radius: 4px;
   padding: 9px 14px;
-  font-size: 14px;
+  font-size: calc(14px * var(--llm-font-scale, 1));
   line-height: 1.55;
 }
 
@@ -671,7 +786,7 @@ body {
 
 .llm-progress-text {
   font-family: var(--font-interface);
-  font-size: 13.5px;
+  font-size: calc(13.5px * var(--llm-font-scale, 1));
   line-height: 1.65;
   color: var(--text-normal);
   white-space: pre-wrap; /* Preserve \n during streaming */
@@ -1081,7 +1196,7 @@ body {
   outline: none;
   resize: none;
   font-family: var(--font-interface);
-  font-size: 14px;
+  font-size: calc(14px * var(--llm-font-scale, 1));
   line-height: 1.5;
   color: var(--text-normal);
   padding: 6px 2px;
@@ -2162,16 +2277,19 @@ body {
 }
 
 .llm-ext-widget-main {
-  font-size: 12.5px;
+  /* Same reading tier as message bodies - the summary is content, not chrome:
+     it inherits the chat font scale and rides the base 14px. */
+  font-size: calc(14px * var(--llm-font-scale, 1));
   color: var(--text-normal);
-  line-height: 1.5;
+  line-height: 1.6;
   overflow-wrap: break-word;
 }
 
 .llm-ext-widget-meta {
-  font-size: 11px;
-  color: var(--text-faint);
+  font-size: calc(12.5px * var(--llm-font-scale, 1));
+  color: var(--text-muted);
   margin-top: 2px;
+  line-height: 1.5;
 }
 
 /* Persistent extension status strip above the input (TUI footer counterpart) */

@@ -44,6 +44,12 @@ export interface UiPrefs {
      * Decision-point interaction cards show in BOTH modes.
      */
     chatDisplayMode: ChatDisplayMode;
+    /**
+     * Relative chat font scale (0.85 - 1.50, default 1). Base sizes follow
+     * Obsidian's own font settings; this only nudges the chat relative to
+     * them. Injected as --llm-font-scale on the view root.
+     */
+    chatFontScale: number;
 }
 
 export interface LLMPluginSettings {
@@ -70,7 +76,8 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
         lastActive: {}
     },
     uiPrefs: {
-        chatDisplayMode: 'concise'
+        chatDisplayMode: 'concise',
+        chatFontScale: 1
     }
 };
 

@@ -23,18 +23,113 @@ export class ChatHistory {
     private lastScrollTime = 0;
     private scrollThrottleMs = 100; // Max 10 scrolls per second
     private pendingScroll = false;
-    /** Extension widgets by key (ctx.ui.setWidget) — one card per key. */
+    /** Extension widgets by key (ctx.ui.setWidget) - one card per key. */
     private extWidgets = new Map<string, HTMLElement>();
+    /** Smart follow-scrolling (ChatGPT/Claude convention): auto-follow only
+     * while the user is at/near the bottom; scrolling up pauses following
+     * until the jump-to-latest button (or a new user message) resumes it. */
+    private followScroll = true;
+    private static readonly NEAR_BOTTOM_PX = 80;
+    private jumpButton: HTMLElement | null = null;
+    private emptyStateEl: HTMLElement | null = null;
+    /** Called when an empty-state example chip is clicked (LLMView fills the input). */
+    public onExampleClick: ((prompt: string) => void) | null = null;
 
     constructor(container: HTMLElement, private host: MarkdownHost) {
         this.container = container;
         this.container.addClass('llm-chat-history');
+        this.container.addEventListener('scroll', () => this.onScroll());
         // Note: workflow save button styles live in styles.css (llm-workflow-save-button)
+    }
+
+    /** Distance from the bottom of the scrollable area, in px. */
+    private distanceFromBottom(): number {
+        return this.container.scrollHeight - this.container.scrollTop - this.container.clientHeight;
+    }
+
+    private isNearBottom(): boolean {
+        return this.distanceFromBottom() <= ChatHistory.NEAR_BOTTOM_PX;
+    }
+
+    private onScroll(): void {
+        if (this.isNearBottom()) {
+            this.followScroll = true;
+            this.updateJumpButton();
+        } else if (this.followScroll) {
+            // Only leaving the bottom zone flips following off - deep
+            // history reads never trigger auto-scroll again on their own.
+            this.followScroll = false;
+            this.updateJumpButton();
+        }
+    }
+
+    private updateJumpButton(): void {
+        if (this.followScroll) {
+            this.jumpButton?.removeClass('is-visible');
+        } else {
+            this.ensureJumpButton().addClass('is-visible');
+        }
+    }
+
+    private ensureJumpButton(): HTMLElement {
+        if (this.jumpButton) return this.jumpButton;
+        // Anchor to the non-scrolling wrapper (LLMView wraps the history in
+        // .llm-chat-history-wrap) so the button stays pinned while content
+        // scrolls under it.
+        const host = this.container.parentElement ?? this.container;
+        const btn = host.createEl('button', {
+            cls: 'llm-jump-to-latest',
+            attr: { 'aria-label': '回到最新' },
+        });
+        btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/></svg>`;
+        btn.addEventListener('click', () => {
+            this.followScroll = true;
+            this.scrollToBottom();
+            this.updateJumpButton();
+        });
+        this.jumpButton = btn;
+        return btn;
+    }
+
+    /**
+     * Empty state (new conversation, no messages): brand mark + example
+     * prompts as click-to-fill chips - the standard onboarding pattern.
+     */
+    public showEmptyState(): void {
+        if (this.messages.length > 0 || this.emptyStateEl) return;
+        const el = this.container.createDiv({ cls: 'llm-empty-state' });
+        el.createDiv({ cls: 'llm-empty-state-title', text: '开始一段对话' });
+        el.createDiv({
+            cls: 'llm-empty-state-sub',
+            text: '与 SmartPi 讨论笔记、检索 vault，或让它帮你写作。',
+        });
+        const examples = el.createDiv({ cls: 'llm-empty-state-examples' });
+        [
+            '帮我检索 vault 里关于「系统设计」的笔记并总结',
+            '把这篇笔记整理成结构化大纲',
+            '根据我的读书笔记写一段评论性文字',
+        ].forEach((prompt) => {
+            const chip = examples.createEl('button', {
+                cls: 'llm-empty-state-chip',
+                text: prompt,
+            });
+            chip.addEventListener('click', () => this.onExampleClick?.(prompt));
+        });
+        this.emptyStateEl = el;
+    }
+
+    public hideEmptyState(): void {
+        this.emptyStateEl?.remove();
+        this.emptyStateEl = null;
     }
 
     addMessage(message: ChatMessage) {
         this.messages.push(message);
+        this.hideEmptyState();
         this.renderMessage(message);
+        // The user just acted (typed/sent) - resume following so their own
+        // message and the reply that follows are immediately visible.
+        if (message.type === 'user') this.followScroll = true;
         this.scrollToBottom();
     }
 
@@ -165,6 +260,7 @@ export class ChatHistory {
     }
 
     private renderMessage(message: ChatMessage) {
+        this.hideEmptyState();
         // Only apply progress styling to actual progress messages, not regular assistant messages
         const isAssistant = message.type === 'assistant';
         const messageClasses = isAssistant
@@ -474,11 +570,14 @@ export class ChatHistory {
         setTimeout(() => button.classList.remove('copied'), 1000);
     }
 
+    /** Scroll to bottom only while the user is following the latest content. */
     private scrollToBottom() {
+        if (!this.followScroll) return;
         this.container.scrollTop = this.container.scrollHeight;
     }
 
     private throttledScrollToBottom(): void {
+        if (!this.followScroll) return;
         const now = Date.now();
 
         if (now - this.lastScrollTime >= this.scrollThrottleMs) {
@@ -601,6 +700,7 @@ export class ChatHistory {
      * transcript export should include it.
      */
     public addReplayedAssistantTurn(text: string, tools: string[], timestamp: Date): HTMLElement {
+        this.hideEmptyState();
         const messageEl = this.container.createDiv({
             cls: 'llm-chat-message llm-chat-assistant-message'
         });
@@ -1043,6 +1143,12 @@ export class ChatHistory {
         this.messages = [];
         this.extWidgets.clear();
         this.container.empty();
+        // The jump button lives on the wrapper (outside the scroller), so it
+        // survives container.empty() - detach explicitly.
+        this.jumpButton?.remove();
+        this.jumpButton = null;
+        this.followScroll = true;
+        this.emptyStateEl = null;
     }
 
     /**

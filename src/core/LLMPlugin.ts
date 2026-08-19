@@ -116,6 +116,13 @@ export class LLMPlugin extends Plugin {
     async saveSettings() {
         await this.saveData(this.settings);
         this.llmService.updateSettings(this.settings);
+        // Live-apply UI prefs (font scale) to any open chat view - no reload.
+        this.app.workspace.getLeavesOfType('llm-view').forEach((leaf) => {
+            const view = leaf.view;
+            if (view instanceof LLMView) {
+                view.applyChatFontScale();
+            }
+        });
     }
 
     public getLLMService(): LLMService {
