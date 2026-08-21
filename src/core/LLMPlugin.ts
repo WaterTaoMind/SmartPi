@@ -67,12 +67,12 @@ export class LLMPlugin extends Plugin {
                 const leaf = this.app.workspace.getLeavesOfType('llm-view')[0];
                 const view = leaf?.view;
                 if (view instanceof LLMView) {
-                    view.confirmAndResetSession();
+                    view.startNewSession();
                 } else {
-                    // Panel not open: reveal it first so the confirm modal has context.
+                    // Panel not open: reveal it first so the reset has context.
                     this.activateView().then(() => {
                         const v = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
-                        if (v instanceof LLMView) v.confirmAndResetSession();
+                        if (v instanceof LLMView) v.startNewSession();
                     });
                 }
             },

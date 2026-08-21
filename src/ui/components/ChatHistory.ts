@@ -1151,29 +1151,6 @@ export class ChatHistory {
         this.emptyStateEl = null;
     }
 
-    /**
-     * Flat markdown transcript of the visible conversation, for archiving a
-     * session into a vault note before starting a fresh one.
-     */
-    public getTranscriptMarkdown(): string {
-        const lines: string[] = [
-            '---',
-            `date: ${new Date().toISOString().split('T')[0]}`,
-            'type: smartpi-chat-archive',
-            'source: smartpi',
-            '---',
-            '',
-            '# SmartPi 会话存档',
-            ''
-        ];
-        for (const m of this.messages) {
-            const who = m.type === 'user' ? '**我**' : '**SmartPi**';
-            const ts = m.timestamp instanceof Date ? m.timestamp.toLocaleString() : String(m.timestamp);
-            lines.push(`### ${who} · ${ts}`, '', m.content, '');
-        }
-        return lines.join('\n');
-    }
-
     getMessages(): ChatMessage[] {
         return [...this.messages];
     }

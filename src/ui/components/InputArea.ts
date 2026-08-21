@@ -105,7 +105,7 @@ export class InputArea {
         // a run is in flight (a session reset mid-run would orphan it).
         this.newSessionBtn = controls.createEl('button', {
             cls: 'llm-new-session-button',
-            attr: { 'data-tooltip': '开启新会话（清空当前上下文，旧记录保留在 .pi-sessions）' }
+            attr: { 'data-tooltip': '开启新会话（旧对话保留在对话列表，可随时切回）' }
         });
         this.newSessionBtn.innerHTML = NewSessionIcon;
         this.newSessionBtn.addEventListener('click', () => this.onNewSession());
@@ -182,6 +182,11 @@ export class InputArea {
 
     setPromptValue(value: string): void {
         this.promptInput.value = value;
+    }
+
+    /** Disable ＋ while a session reset is in flight (it can take minutes). */
+    setNewSessionEnabled(enabled: boolean): void {
+        this.newSessionBtn.disabled = !enabled;
     }
 
     setLoading(loading: boolean): void {

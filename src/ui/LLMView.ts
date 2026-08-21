@@ -1,4 +1,4 @@
-import { ItemView, WorkspaceLeaf, Notice, MarkdownView, Modal, Setting, App } from 'obsidian';
+import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
 import { AgentBackend, LLMRequest, RequestState, QueueState, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
@@ -10,6 +10,7 @@ import { CommandPickerModal } from './CommandPickerModal';
 import { ModelPickerModal, ThinkingLevelPickerModal, noticeModelSwitched } from './ModelPickerModal';
 import { AgentModelInfo, AgentThinkingLevel } from '../core/types';
 import { SessionIndex } from '../sessions/SessionIndex';
+import { friendlyAgentError } from '../utils/agentErrors';
 import * as fs from 'fs';
 
 /**
@@ -40,6 +41,10 @@ export class LLMView extends ItemView {
     };
     private currentAbortController?: AbortController;
     private runCardEl: HTMLElement | null = null;
+    /** Interval that flips the run card off "正在连接 agent…" once it is up. */
+    private connectingPoll?: number;
+    /** Guards startNewSession against re-entry (＋ is no longer modal-gated). */
+    private newSessionInFlight = false;
 
     constructor(leaf: WorkspaceLeaf, plugin: LLMPlugin) {
         super(leaf);
@@ -62,6 +67,15 @@ export class LLMView extends ItemView {
     async onClose() {
         // Drop the panel's document-level Escape listener when the view goes away.
         this.conversationPanel?.hide();
+        this.stopConnectingPoll();
+    }
+
+    /** Stop the cold-start status poll, if one is running. */
+    private stopConnectingPoll(): void {
+        if (this.connectingPoll !== undefined) {
+            window.clearInterval(this.connectingPoll);
+            this.connectingPoll = undefined;
+        }
     }
 
     async onOpen() {
@@ -106,9 +120,10 @@ export class LLMView extends ItemView {
             isActive: (entry) => entry.sessionId === this.activeSessionIdForHighlight(),
             isBusy: () => this.llmService.isBusy(),
             onOpen: (entry) => this.openConversation(entry),
-            onNew: () => this.confirmAndResetSession(),
+            onNew: () => this.startNewSession(),
             onRename: (entry) => this.renameConversation(entry),
             onTogglePin: (entry) => this.togglePinConversation(entry),
+            onArchive: (entry) => this.archiveConversation(entry),
             onDelete: (entry) => this.deleteConversation(entry),
         });
 
@@ -150,7 +165,7 @@ export class LLMView extends ItemView {
         };
 
         this.inputArea.onNewSession = () => {
-            this.confirmAndResetSession();
+            this.startNewSession();
         };
 
         this.inputArea.onToggleHistory = () => {
@@ -338,35 +353,38 @@ public async openCommandPicker(): Promise<void> {
 
 /**
  * Model switcher over the agent's live catalog (set_model RPC - no
- * respawn, effective on the next turn). The choice is persisted to
- * piModeConfig so respawns keep it. Reasoning models get a thinking-tier
+ * respawn, effective on the next turn). Reasoning models get a thinking-tier
  * follow-up; non-reasoning ones skip it. Busy-guarded: mid-run switches
  * would make the run's provider state ambiguous.
+ *
+ * Persistence differs by backend: pi re-reads provider/model from its spawn
+ * args, so the choice survives a respawn; prime ignores those flags and its
+ * daemon reverts to its own model on respawn (the switch is live-only). The
+ * choice is persisted either way — for pi it is the mechanism, for prime it
+ * keeps the picker's "current" marker honest about what the user asked for.
  */
 public async openModelPicker(): Promise<void> {
     if (this.llmService.isBusy()) {
         new Notice('Agent 正在处理，完成后再切换模型');
         return;
     }
-    if (this.backend() === 'prime') {
-        // Prime has no omniroute provider auth (its model catalog is empty
-        // via our gateway) - set_model there can only fail. Settings-tab
-        // respawn remains the prime path.
-        new Notice('prime 后端暂不支持在线切换模型，请在设置页修改');
-        return;
-    }
+    // Both backends share ~/.pi/agent/models.json (prime via symlink,
+    // verified 2026-08-19: get_available_models/set_model/set_thinking_level
+    // all succeed under prime) — no backend-specific gating needed.
     const connecting = new Notice('正在连接 agent…', 0);
     let models: AgentModelInfo[];
     try {
         models = await this.llmService.getAvailableModels();
     } catch (e) {
         connecting.hide();
-        new Notice('获取模型列表失败：' + (e instanceof Error ? e.message : String(e)));
+        // Reaching here means spawn/RPC failed, not that the catalog is
+        // empty — say which, with the actionable guidance.
+        new Notice('获取模型列表失败：' + friendlyAgentError(e, this.backend()));
         return;
     }
     connecting.hide();
     if (models.length === 0) {
-        new Notice('模型目录为空（agent 未启动或未注册 provider）');
+        new Notice('模型目录为空（agent 已启动但未注册任何 provider，请检查 models.json）');
         return;
     }
     const cfg = this.plugin.settings.piModeConfig;
@@ -377,9 +395,12 @@ public async openModelPicker(): Promise<void> {
             cfg.model = m.id;
             await this.plugin.saveSettings();
             noticeModelSwitched(m);
+            if (this.backend() === 'prime') {
+                new Notice('注意：prime 的模型切换只对当前进程有效，重启 agent 后会回到 daemon 自己的模型');
+            }
             this.offerThinkingLevel(m);
         } catch (e) {
-            new Notice('切换模型失败：' + (e instanceof Error ? e.message : String(e)));
+            new Notice('切换模型失败：' + friendlyAgentError(e, this.backend()));
         }
     }).open();
 }
@@ -395,7 +416,7 @@ private offerThinkingLevel(m: AgentModelInfo): void {
                 await this.llmService.setAgentThinkingLevel(level);
                 new Notice(`思考强度已设为 ${level}`);
             } catch (e) {
-                new Notice('设置思考强度失败：' + (e instanceof Error ? e.message : String(e)));
+                new Notice('设置思考强度失败：' + friendlyAgentError(e, this.backend()));
             }
         }).open();
     }).catch(() => { /* tiers unavailable - skip silently */ });
@@ -424,7 +445,7 @@ private async openConversation(entry: SessionEntry): Promise<void> {
         this.conversationPanel.hide();
         new Notice(`已切换对话：${entry.title}`);
     } catch (e) {
-        new Notice('切换对话失败：' + (e instanceof Error ? e.message : String(e)));
+        new Notice('切换对话失败：' + friendlyAgentError(e, this.backend()));
     }
 }
 
@@ -536,8 +557,7 @@ private deleteConversation(entry: SessionEntry): void {
             // A queued message CAN fail on its own (process death, queue
             // refusal) - surface it instead of silently dropping the text
             // the user already saw painted as queued.
-            const msg = e instanceof Error ? e.message : String(e);
-            new Notice('排队消息发送失败：' + msg);
+            new Notice('排队消息发送失败：' + friendlyAgentError(e, this.backend()));
         });
     }
 
@@ -568,19 +588,36 @@ private deleteConversation(entry: SessionEntry): void {
             // in verbose. Interaction cards are NOT affected - decision
             // points stay visible in both modes.
             const concise = this.displayMode() === 'concise';
+            let streamedOnce = false;
+            let toolCount = 0;
             if (concise) {
                 // Immediate liveness cue: the card never renders as an empty
                 // shell while waiting for the first token or tool call.
-                this.chatHistory.updateRunStatus(streamingEl, '正在思考…');
+                // "正在连接 agent…" covers the cold-start window (spawn +
+                // daemon rehydration) before the run's first event lands.
+                // The label is a live state, not a snapshot: prime's cold
+                // start can take minutes, and a frozen "正在连接 agent…" for
+                // the whole run is the very opacity this is meant to fix.
+                const up = this.llmService.isAgentUp();
+                this.chatHistory.updateRunStatus(streamingEl, up ? '正在思考…' : '正在连接 agent…');
+                if (!up) {
+                    this.connectingPoll = window.setInterval(() => {
+                        if (!this.llmService.isAgentUp()) return;
+                        this.stopConnectingPoll();
+                        // Only if no run event has taken over the line yet.
+                        if (!streamedOnce && toolCount === 0 && streamingEl) {
+                            this.chatHistory.updateRunStatus(streamingEl, '正在思考…');
+                        }
+                    }, 500);
+                }
             }
-            let streamedOnce = false;
-            let toolCount = 0;
 
             const request: LLMRequest = {
                 prompt,
                 signal: this.currentAbortController.signal,
                 onStreamChunk: (chunk: string) => {
                     accumulated += chunk;
+                    this.stopConnectingPoll();
                     if (concise) {
                         if (!streamedOnce) {
                             streamedOnce = true;
@@ -591,6 +628,7 @@ private deleteConversation(entry: SessionEntry): void {
                     }
                 },
                 onToolStart: (toolName: string) => {
+                    this.stopConnectingPoll();
                     if (concise) {
                         toolCount++;
                         this.chatHistory.updateRunStatus(streamingEl!, `⚙ ${toolName}（第 ${toolCount} 个工具）…`);
@@ -646,12 +684,13 @@ private deleteConversation(entry: SessionEntry): void {
         } catch (error) {
             // Finalize the streaming card so it doesn't stay in the
             // spinning "running" state after a failure or cancel.
-            const errMsg = error instanceof Error ? error.message : String(error);
             if (streamingEl) {
                 streamingEl.removeClass('llm-progress-message');
                 const textEl = streamingEl.querySelector('.llm-progress-text');
                 if (textEl && !textEl.textContent) {
-                    textEl.textContent = `⚠️ ${error.name === 'AbortError' ? 'Request cancelled' : `Request failed: ${errMsg}`}`;
+                    textEl.textContent = `⚠️ ${error.name === 'AbortError'
+                        ? 'Request cancelled'
+                        : 'Request failed: ' + friendlyAgentError(error, this.backend())}`;
                 }
                 streamingEl.addClass('llm-progress-complete');
             }
@@ -660,9 +699,10 @@ private deleteConversation(entry: SessionEntry): void {
                 new Notice('Request cancelled');
             } else {
                 console.error('SmartPi request failed:', error);
-                new Notice('SmartPi request failed: ' + errMsg);
+                new Notice('SmartPi request failed: ' + friendlyAgentError(error, this.backend()));
             }
         } finally {
+            this.stopConnectingPoll();
             this.currentAbortController = undefined;
             this.setLoading(false);
             // Run is settled (or failed/cancelled): drop the reference so a
@@ -807,47 +847,70 @@ private async handleDialogRequest(req: any): Promise<any> {
 
     /**
      * Human-triggered session reset ("纯被动工具": state changes are always
-     * explicit user actions, never automatic). Confirms first because the
-     * current context is dropped (session JSONL itself is kept on disk, and
-     * the chat transcript visible in the panel can optionally be archived
-     * into the vault as a note before wiping the screen).
+     * explicit user actions, never automatic). Opens directly with NO
+     * confirmation: the conversation list (and the jsonl on disk) keeps every
+     * old conversation one click away, and per-conversation "存档为笔记" in
+     * the panel preserves transcripts that matter — matching the mainstream
+     * ChatGPT-style "new conversation" behavior (2026-08-19 user feedback).
      */
-    public confirmAndResetSession() {
+    public async startNewSession(): Promise<void> {
         if (this.llmService.isBusy()) {
             new Notice('Agent is running — stop it before starting a new session.');
             return;
         }
-        new NewSessionModal(this.app, async (archive) => {
-            try {
-                if (archive) await this.archiveTranscript();
-                await this.llmService.resetConversation();
-                // A brand-new conversation: clear the persisted pointer (its
-                // id is only learned after the first prompt).
-                await this.plugin.sessionStore.setLastActive(this.backend(), null);
-                this.chatHistory.clear();
-                this.chatHistory.showEmptyState();
-                this.conversationPanel.refresh();
-                new Notice('🧹 新对话已开始' + (archive ? '（旧对话已存为笔记）' : ''));
-            } catch (e) {
-                new Notice('Failed to start new session: ' + (e instanceof Error ? e.message : String(e)));
-            }
-        }).open();
+        // isBusy() only covers runs. Without the confirmation modal the ＋ acts
+        // instantly and can block for minutes on a prime cold start, so a
+        // second click would run a concurrent reset whose ensureProcess kills
+        // the spawn the first one is still awaiting.
+        if (this.newSessionInFlight) {
+            new Notice('正在开始新对话…');
+            return;
+        }
+        this.newSessionInFlight = true;
+        this.inputArea.setNewSessionEnabled(false);
+        const connecting = new Notice('正在连接 agent…', 0);
+        try {
+            await this.llmService.resetConversation();
+            // A brand-new conversation: clear the persisted pointer (its
+            // id is only learned after the first prompt).
+            await this.plugin.sessionStore.setLastActive(this.backend(), null);
+            this.chatHistory.clear();
+            this.chatHistory.showEmptyState();
+            this.conversationPanel.refresh();
+            new Notice('🧹 新对话已开始（旧对话保留在对话列表）');
+        } catch (e) {
+            new Notice('新对话启动失败：' + friendlyAgentError(e, this.backend()));
+        } finally {
+            connecting.hide();
+            this.newSessionInFlight = false;
+            this.inputArea.setNewSessionEnabled(true);
+        }
     }
 
     /**
-     * Save the visible chat transcript as a vault note before wiping it.
-     * Best-effort: failures degrade to a Notice, never block the reset.
+     * Archive a conversation from the panel into the vault as a markdown
+     * note (full transcript, not just the replayed tail). Best-effort:
+     * failures degrade to a Notice.
      */
-    private async archiveTranscript(): Promise<void> {
-        const text = this.chatHistory.getTranscriptMarkdown();
-        if (!text || !text.trim()) return;
-        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        const path = `.pi-sessions/archives/chat-${stamp}.md`;
-        await this.app.vault.create(path, text).catch(async () => {
-            // Folder missing → create then retry once
-            await this.app.vault.createFolder('.pi-sessions/archives').catch(() => {});
-            await this.app.vault.create(path, text);
-        });
+    private async archiveConversation(entry: SessionEntry): Promise<void> {
+        try {
+            const md = sessionToMarkdown(entry.file, entry.title);
+            if (!md) {
+                new Notice('该对话没有可存档的内容');
+                return;
+            }
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+            const safeTitle = (entry.title || 'chat').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
+            const path = `.pi-sessions/archives/${safeTitle}-${stamp}.md`;
+            await this.app.vault.create(path, md).catch(async () => {
+                // Folder missing → create then retry once
+                await this.app.vault.createFolder('.pi-sessions/archives').catch(() => {});
+                await this.app.vault.create(path, md);
+            });
+            new Notice(`已存档为笔记：${path}`);
+        } catch (e) {
+            new Notice('存档失败：' + (e instanceof Error ? e.message : String(e)));
+        }
     }
 
     /**
@@ -905,35 +968,75 @@ private async handleDialogRequest(req: any): Promise<any> {
     }
 }
 
+/** "ipython ×12、read ×2" — counts by name, in first-use order. */
+function summarizeToolCalls(names: string[]): string {
+    const counts = new Map<string, number>();
+    for (const n of names) counts.set(n, (counts.get(n) ?? 0) + 1);
+    return [...counts].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join('、');
+}
+
 /**
- * Confirm-before-reset for a new session. Offers an optional one-click
- * archive of the current transcript into the vault before wiping the panel.
+ * Render a session jsonl as a markdown transcript note (FULL history, unlike
+ * the replayed UI tail). Tool calls collapse to quote lines above the reply.
+ * Empty string when the file has no user/assistant turns worth keeping.
+ * Best-effort: any parse/IO failure degrades to empty.
  */
-class NewSessionModal extends Modal {
-    constructor(app: App, private onConfirm: (archive: boolean) => void) {
-        super(app);
+function sessionToMarkdown(file: string, title: string): string {
+    type Turn = { role: 'user' | 'assistant'; text: string; tools: string[] };
+    const turns: Turn[] = [];
+    try {
+        const raw = fs.readFileSync(file, 'utf-8');
+        for (const line of raw.split('\n')) {
+            if (!line) continue;
+            let e: any;
+            try { e = JSON.parse(line); } catch { continue; }
+            if (e?.type !== 'message' || !e.message?.role) continue;
+            const m = e.message;
+            const blocks: any[] = Array.isArray(m.content) ? m.content : [];
+            const text = blocks
+                .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
+                .map((b: any) => b.text)
+                .join('\n')
+                .trim();
+            const tools = blocks
+                .filter((b: any) => b?.type === 'toolCall')
+                .map((b: any) => String(b.name || 'tool'));
+            if (m.role === 'user') {
+                // tool-result-only user entries carry no prose — skip them
+                if (!text) continue;
+                turns.push({ role: 'user', text, tools: [] });
+            } else if (m.role === 'assistant') {
+                if (!text && tools.length === 0) continue;
+                // One logical agent turn spans many assistant messages (each
+                // tool call is its own message). Emitting a section per
+                // message produced ~160 "## Agent" headings for 33 user turns
+                // on a real prime session, most containing only a tool line —
+                // so fold a contiguous run into a single section.
+                const last = turns[turns.length - 1];
+                if (last && last.role === 'assistant') {
+                    last.tools.push(...tools);
+                    if (text) last.text = last.text ? `${last.text}\n\n${text}` : text;
+                } else {
+                    turns.push({ role: 'assistant', text, tools });
+                }
+            }
+        }
+    } catch {
+        return '';
     }
+    if (turns.length === 0) return '';
 
-    onOpen() {
-        const { contentEl } = this;
-        contentEl.createEl('h3', { text: '开启新会话？' });
-        contentEl.createEl('p', {
-            text: '当前对话上下文将被清空（Pi 侧的会话记录仍保留在 .pi-sessions/*.jsonl，不会删除）。'
-        });
-        new Setting(contentEl)
-            .addButton(btn => btn
-                .setButtonText('存档并开新会话')
-                .setCta()
-                .onClick(() => { this.close(); this.onConfirm(true); }))
-            .addButton(btn => btn
-                .setButtonText('直接开新会话')
-                .onClick(() => { this.close(); this.onConfirm(false); }))
-            .addButton(btn => btn
-                .setButtonText('取消')
-                .onClick(() => this.close()));
+    const lines: string[] = [`# ${title || '对话存档'}`, `> 由 SmartPi 存档于 ${new Date().toLocaleString()}`, ''];
+    for (const t of turns) {
+        if (t.role === 'user') {
+            lines.push('## 用户', '', t.text, '');
+        } else {
+            lines.push('## Agent', '');
+            if (t.tools.length > 0) {
+                lines.push(`> 工具调用：${summarizeToolCalls(t.tools)}`, '');
+            }
+            if (t.text) lines.push(t.text, '');
+        }
     }
-
-    onClose() {
-        this.contentEl.empty();
-    }
+    return lines.join('\n');
 }

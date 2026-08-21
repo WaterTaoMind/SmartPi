@@ -1,6 +1,6 @@
 import { App, Modal, Setting } from 'obsidian';
 import { SessionEntry } from '../core/types';
-import { CloseIcon, PinIcon, PlusIcon, RenameIcon, TrashIcon } from '../constants/icons';
+import { CloseIcon, PinIcon, PlusIcon, RenameIcon, SaveAsNoteIcon, TrashIcon } from '../constants/icons';
 
 /**
  * ConversationPanel — the conversation list, as a sheet over the chat view.
@@ -8,7 +8,8 @@ import { CloseIcon, PinIcon, PlusIcon, RenameIcon, TrashIcon } from '../constant
  * Design notes (product decision): this is a ChatGPT-style "对话列表", not a
  * developer-facing session explorer. Vocabulary is "对话" everywhere; the
  * jsonl/session plumbing never surfaces. Click = continue that conversation
- * (context intact), ＋ = new conversation, hover actions = pin / rename /
+ * (context intact), ＋ = new conversation (opens directly, no confirm —
+ * the list is the undo), hover actions = pin / rename / archive-as-note /
  * delete (trash, recoverable). Grouped by recency; pinned on top.
  */
 export interface ConversationPanelHandlers {
@@ -19,6 +20,7 @@ export interface ConversationPanelHandlers {
     onNew: () => void;
     onRename: (entry: SessionEntry) => void;
     onTogglePin: (entry: SessionEntry) => void;
+    onArchive: (entry: SessionEntry) => void;
     onDelete: (entry: SessionEntry) => void;
 }
 
@@ -44,7 +46,12 @@ export class ConversationPanel {
             attr: { title: '开启新对话（旧对话保留）' }
         });
         newBtn.innerHTML = PlusIcon;
-        newBtn.addEventListener('click', () => this.handlers.onNew());
+        newBtn.addEventListener('click', () => {
+            // Dismiss the sheet like onOpen does: otherwise the list stays
+            // draped over the new empty chat it just created.
+            this.hide();
+            this.handlers.onNew();
+        });
 
         const closeBtn = header.createEl('button', {
             cls: 'llm-conversation-panel-button',
@@ -153,6 +160,16 @@ export class ConversationPanel {
         renameBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             this.handlers.onRename(entry);
+        });
+
+        const archiveBtn = actions.createEl('button', {
+            cls: 'llm-conversation-item-action',
+            attr: { title: '存档为笔记（完整对话写入 vault）' }
+        });
+        archiveBtn.innerHTML = SaveAsNoteIcon;
+        archiveBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.handlers.onArchive(entry);
         });
 
         const deleteBtn = actions.createEl('button', {

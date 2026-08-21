@@ -4,6 +4,8 @@ import { App, MarkdownView } from 'obsidian';
 import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState, AgentCommand, AgentModelInfo, AgentThinkingLevel } from '../core/types';
 import { logger } from '../utils/smartLogger';
 import { PathResolver } from '../utils/pathUtils';
+import { friendlyAgentError, AGENT_ERROR_PREFIX } from '../utils/agentErrors';
+import { getLoginShellEnv } from '../utils/loginShellEnv';
 import { SessionIndex } from '../sessions/SessionIndex';
 import * as path from 'path';
 import * as fs from 'fs';
@@ -335,23 +337,52 @@ export class PiAgentService {
     }
 
     /**
-     * Scrape proxy env vars from ~/.zshrc (same pattern as user's launchd scripts:
-     * GUI apps on macOS don't inherit shell environment)
+     * Scrape proxy env vars from ~/.zshrc — the fallback for when the login
+     * shell cannot be captured (see loginShellEnv.ts, which is the primary
+     * mechanism; GUI apps on macOS don't inherit the shell environment).
+     *
+     * Statement-aware on purpose: a line-anchored match misses the extremely
+     * common `export http_proxy=... && export https_proxy=...` form, which is
+     * what this user's .zshrc uses — verified 2026-08-20 that the old regex
+     * scraped http_proxy and silently dropped https_proxy, so the child was
+     * left in a half-configured proxy state. no_proxy matters too: without it
+     * the local OmniRoute gateway and other loopback traffic would be pushed
+     * through the proxy.
      */
     private scrapeProxyFromZshrc(): Record<string, string> {
         const home = process.env.HOME || process.env.USERPROFILE || '';
         const zshrcPath = path.join(home, '.zshrc');
         const result: Record<string, string> = {};
+        const vars = ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'no_proxy', 'NO_PROXY'];
         try {
             if (!fs.existsSync(zshrcPath)) return result;
             const content = fs.readFileSync(zshrcPath, 'utf-8');
-            for (const varName of ['http_proxy', 'https_proxy', 'HTTP_PROXY', 'HTTPS_PROXY']) {
-                // Match: export VAR=value or VAR=value (quoted or unquoted)
-                const re = new RegExp(`^\\s*(?:export\\s+)?${varName}=["']?([^"'\\n]+)["']?`, 'm');
-                const match = content.match(re);
-                if (match && match[1]) {
-                    result[varName] = match[1].trim();
+            // Split into statements so `A && B`, `A; B` and multi-line files
+            // are all handled by the same anchored match.
+            const statements = content.split(/\n|&&|;/);
+            for (const varName of vars) {
+                const re = new RegExp(`^\\s*(?:export\\s+)?${varName}=["']?([^"'\\n]+)["']?`);
+                for (const stmt of statements) {
+                    const match = stmt.match(re);
+                    if (!match || !match[1]) continue;
+                    const value = match[1].trim();
+                    // No shell here to expand references (`NO_PROXY="$no_proxy"`
+                    // is a common idiom) — dropping the value lets the
+                    // case-mirroring below fill it from its resolved twin,
+                    // whereas passing "$no_proxy" through verbatim would make
+                    // the child bypass the proxy for a host literally named
+                    // "$no_proxy" and proxy everything else.
+                    if (value.includes('$')) break;
+                    result[varName] = value;
+                    break;
                 }
+            }
+            // Shells treat the lower/upper spellings as separate variables and
+            // libraries disagree about which they read; a profile that sets one
+            // means both.
+            for (const [lower, upper] of [['http_proxy', 'HTTP_PROXY'], ['https_proxy', 'HTTPS_PROXY'], ['no_proxy', 'NO_PROXY']]) {
+                if (result[lower] && !result[upper]) result[upper] = result[lower];
+                if (result[upper] && !result[lower]) result[lower] = result[upper];
             }
         } catch (e) {
             logger.warn('⚠️', `Failed to scrape proxy from .zshrc: ${e}`);
@@ -360,14 +391,33 @@ export class PiAgentService {
     }
 
     /**
-     * Build the environment for the Pi subprocess.
-     * Handles two GUI-app gaps: API keys and proxy vars.
+     * Build the environment for the agent subprocess.
+     *
+     * Baseline is the user's interactive login shell, so an agent spawned by
+     * the plugin sees the same world as one started from a terminal. This is
+     * what keeps the two backends comparable: prime-agent's extensions run in
+     * a terminal-launched daemon, pi's run in the child spawned here, and any
+     * gap between the two environments shows up as a feature that works on one
+     * backend and silently does nothing on the other.
+     *
+     * process.env fills whatever the shell does not define; explicit fixups
+     * (proxy fallback, API key, vault path) are applied on top.
      */
-    private buildSpawnEnv(): Record<string, string> {
+    private async buildSpawnEnv(): Promise<Record<string, string>> {
         const env: Record<string, string> = {};
         // Copy process.env, filtering out undefined values
         for (const [k, v] of Object.entries(process.env)) {
             if (v !== undefined) env[k] = v;
+        }
+
+        // 0. Login shell wins where it defines a variable: its PATH and
+        //    exported credentials are the ones the user's tooling expects,
+        //    and launchd's minimal environment is not.
+        const loginEnv = await getLoginShellEnv();
+        if (loginEnv) {
+            Object.assign(env, loginEnv);
+        } else {
+            logger.warn('⚠️', 'Login shell environment unavailable; falling back to Obsidian process env');
         }
 
         // 1. Proxy: prefer existing env, fall back to .zshrc scrape
@@ -474,13 +524,20 @@ export class PiAgentService {
             args.push('-e', extDir);
         }
 
+        const spawnEnv = await this.buildSpawnEnv();
+
         logger.info('🚀', `Starting ${this.isPrime ? 'Prime Agent' : 'Pi'} RPC: ${piPath} ${args.join(' ')}`);
 
         this.process = spawn(piPath, args, {
             stdio: ['pipe', 'pipe', 'pipe'],
             cwd: this.getVaultPath(),  // Pi's builtin tools (read/write/bash) operate in the vault
-            env: this.buildSpawnEnv()
+            env: spawnEnv
         });
+        // Every listener below closes over THIS process. A killed process
+        // emits 'exit' asynchronously — often after its replacement has been
+        // spawned — so each handler must check it is still the live one
+        // before tearing anything down (see handleProcessDeath's guard).
+        const proc = this.process;
 
         this.sessionStartTime = Date.now();
         this.spawnedProvider = this.piConfig.provider;
@@ -496,21 +553,38 @@ export class PiAgentService {
 
         this.rl.on('line', (line) => this.handleLine(line));
 
-        this.process.stderr?.on('data', (data) => {
+        // Ring buffer of recent stderr lines: on an abnormal exit the tail is
+        // surfaced to the user so they see WHY the process died (missing
+        // gateway, bad config, daemon conflict), not just "exited with code".
+        // Kept per-process (not on `this`): a respawn would otherwise clear
+        // the buffer before the dying process's own 'exit' event arrives.
+        let stderrTail = '';
+        proc.stderr?.on('data', (data) => {
             const msg = data.toString().trim();
             if (msg) {
                 logger.warn('⚠️', `Pi stderr: ${msg.substring(0, 200)}`);
+                stderrTail = (stderrTail + '\n' + msg).slice(-800);
             }
         });
 
-        this.process.on('error', (err) => {
+        proc.on('error', (err) => {
             logger.error('❌', `Pi process error: ${err.message}`);
-            this.handleProcessDeath(err);
+            // spawn ENOENT (binary missing) is the #1 silent failure — say
+            // which command was missing and how to fix it instead of leaking
+            // the raw errno.
+            const friendly = (err as NodeJS.ErrnoException).code === 'ENOENT'
+                ? new Error(`${AGENT_ERROR_PREFIX}未找到 ${this.agentBinary} 命令：请确认已安装（pi: npm i -g pi），或在插件设置里指定可执行文件的完整路径`)
+                : new Error(`${AGENT_ERROR_PREFIX}${this.agentBinary} 进程启动失败：${err.message}`);
+            this.handleProcessDeath(friendly, proc);
         });
 
-        this.process.on('exit', (code, signal) => {
+        proc.on('exit', (code, signal) => {
             logger.info('🔚', `Pi process exited: code=${code} signal=${signal}`);
-            this.handleProcessDeath(new Error(`Pi exited with code ${code}`));
+            const err = (code === 0 && !signal)
+                ? new Error(`${this.agentBinary} process exited`)
+                : new Error(`${AGENT_ERROR_PREFIX}${this.agentBinary} 进程异常退出（code=${code}${signal ? ` signal=${signal}` : ''}）`
+                    + (stderrTail ? `：${stderrTail.slice(-300)}` : '。请查看 Obsidian 控制台日志，或手动运行 `' + this.agentBinary + '` 复现'));
+            this.handleProcessDeath(err, proc);
         });
 
         // Wait for RPC to be ready by sending a get_state probe
@@ -728,7 +802,12 @@ export class PiAgentService {
             await new Promise(r => setTimeout(r, 200));
         }
 
-        throw new Error('Pi RPC failed to become ready within timeout');
+        throw new Error(
+            `${AGENT_ERROR_PREFIX}${this.agentBinary} 启动超时（${Math.round(maxWait / 1000)}s）` +
+            (this.isPrime
+                ? '：daemon 冷启动可能需要数分钟，请稍后重试；若持续超时请检查 prime-agent 状态'
+                : '：请检查 OmniRoute 网关 (localhost:20128) 是否在运行，或 pi 安装是否完整')
+        );
     }
 
     /**
@@ -740,9 +819,20 @@ export class PiAgentService {
     }
 
     /**
-     * Handle process death
+     * Handle process death.
+     *
+     * `source` is the process the event came from. A killed process emits
+     * 'exit' asynchronously, typically AFTER ensureProcess has already spawned
+     * its replacement (respawn paths: stale-session restart, resetConversation
+     * fallback). Without this guard the old process's exit tears down the NEW
+     * readline/process handle and rejects its in-flight get_state probe, so
+     * every respawn ends in a bogus "启动超时" plus an orphaned child.
      */
-    private handleProcessDeath(error: Error): void {
+    private handleProcessDeath(error: Error, source: ChildProcess): void {
+        if (source !== this.process) {
+            logger.debug('🔚', 'Ignoring death of superseded agent process');
+            return;
+        }
         this.isReady = false;
         this.cancelPrimeSettle();
         this.cancelNoRunWatchdog();
@@ -796,6 +886,14 @@ export class PiAgentService {
         if (this.process) {
             logger.info('🛑', `Shutting down ${this.isPrime ? 'Prime Agent' : 'Pi'} RPC`);
             this.process.kill('SIGTERM');
+            // Reject this process's outstanding RPCs here rather than leaving
+            // them to its 'exit' event: that event is now guarded against
+            // superseding a replacement process, so on a kill-then-respawn it
+            // no longer clears them (they would otherwise stall until their
+            // own 30s sendCommand timeout).
+            const err = new Error(`${this.agentBinary} process was shut down`);
+            for (const pending of this.pendingResponses.values()) pending.reject(err);
+            this.pendingResponses.clear();
             this.cleanup();
         }
         // currentSessionId intentionally survives shutdown: it is what makes a
@@ -1154,6 +1252,13 @@ export class PiAgentService {
                         const lines = Array.isArray(event.widgetLines)
                             ? event.widgetLines.map((l: unknown) => stripAnsi(String(l)))
                             : null;
+                        // Widgets are a fire-and-forget path with no user-visible
+                        // failure mode: an extension that sets and then clears its
+                        // own widget (its work failed) is indistinguishable from
+                        // one that never ran. Log both so "the card never showed"
+                        // can be attributed from the console.
+                        logger.debug('🧩', `Widget ${lines === null ? 'cleared' : 'set'}: key=${event.widgetKey}`
+                            + (lines ? ` lines=${lines.length} head=${JSON.stringify(lines[0]?.slice(0, 60) ?? '')}` : ''));
                         this.onWidgetUpdate(event.widgetKey, lines, event.widgetPlacement);
                     }
                 } else if (method === 'setStatus') {
@@ -1416,6 +1521,18 @@ export class PiAgentService {
         return this.busy;
     }
 
+    /**
+     * True when a live RPC connection exists (process spawned AND ready).
+     * False while cold-starting (prime daemon rehydration can take minutes)
+     * or after a crash — the UI shows "正在连接 agent…" until this flips.
+     */
+    isAgentUp(): boolean {
+        // Mirrors ensureProcess's fast path: a live-but-stale process still
+        // costs the caller a full respawn, so it is NOT "up" for the purpose
+        // of telling the user whether they are about to wait on a cold start.
+        return !!this.process && this.isReady && !this.isSessionStale();
+    }
+
     /** Mirror of the agent's pending steer/follow-up queues. */
     getQueueState(): QueueState {
         return this.queueState;
@@ -1474,8 +1591,10 @@ export class PiAgentService {
     /**
      * The live model catalog (get_available_models RPC) - includes models
      * registered at runtime by extensions (e.g. the omniroute gateway via
-     * obsidian-vault), not just built-in providers. Empty when the agent
-     * is unavailable or exposes no models (prime without provider auth).
+     * obsidian-vault), not just built-in providers. Empty when the agent is
+     * unavailable. Both backends share ~/.pi/agent/models.json (prime via
+     * symlink), so the catalog is identical across pi/prime — verified
+     * 2026-08-19 (3 models on both).
      */
     async getAvailableModels(): Promise<AgentModelInfo[]> {
         try {
@@ -1493,8 +1612,12 @@ export class PiAgentService {
                     reasoning: m.reasoning === true,
                 }));
         } catch (e) {
+            // Do NOT swallow: an empty list and a dead daemon are different
+            // problems, and only the caller can tell the user which one it is
+            // ("模型目录为空" for the former, the actionable spawn/connect
+            // guidance for the latter). Its sole caller catches this.
             logger.warn('⚠️', `get_available_models failed: ${e}`);
-            return [];
+            throw e instanceof Error ? e : new Error(String(e));
         }
     }
 

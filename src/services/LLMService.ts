@@ -31,6 +31,11 @@ export class LLMService {
         return this.piAgentService.isBusy();
     }
 
+    /** True when a live RPC connection exists (false during cold start/crash). */
+    isAgentUp(): boolean {
+        return this.piAgentService.isAgentUp();
+    }
+
     /** Subscribe to pending steer/follow-up queue changes. */
     setQueueHandler(cb: (state: QueueState) => void): void {
         this.piAgentService.setQueueHandler(cb);

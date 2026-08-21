@@ -2147,7 +2147,7 @@ body {
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
-  padding-right: 76px; /* keep room for hover actions */
+  padding-right: 104px; /* keep room for hover actions (pin/rename/archive/delete) */
 }
 
 .llm-conversation-item-meta {
@@ -2156,7 +2156,7 @@ body {
   margin-top: 2px;
 }
 
-/* Hover actions: pin / rename / delete (top-right, quiet until hover) */
+/* Hover actions: pin / rename / archive / delete (top-right, quiet until hover) */
 .llm-conversation-item-actions {
   position: absolute;
   top: 5px;
