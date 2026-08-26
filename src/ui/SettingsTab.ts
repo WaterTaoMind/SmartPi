@@ -71,7 +71,7 @@ export class LLMSettingTab extends PluginSettingTab {
             .setName('Model')
             .setDesc('Model ID (provider-specific format).')
             .addText(text => text
-                .setPlaceholder('oc/deepseek-v4-flash-free')
+                .setPlaceholder('oc/x-preview-f-free')
                 .setValue(cfg.model)
                 .onChange(async (value) => {
                     if (value.trim().length > 0) {

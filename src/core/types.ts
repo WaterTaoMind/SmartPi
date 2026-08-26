@@ -64,7 +64,7 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
         agentBackend: 'pi',
         piPath: 'pi',
         provider: 'omniroute',
-        model: 'oc/deepseek-v4-flash-free',
+        model: 'oc/x-preview-f-free',
         sessionDir: '',
         extensionsDir: '',
         autoApproveProjectTrust: true,
