@@ -49,6 +49,18 @@ function classifyAgentError(e: unknown, raw: string, binName: string, backend: A
             ? 'daemon 冷启动可能需要数分钟，可稍后重试；若持续超时请检查 prime-agent 状态'
             : '请检查 OmniRoute 网关 (localhost:20128) 与模型可用性');
     }
+    // prime-only trap (incident 2026-09-02): after aborting an ipython cell
+    // the kernel may keep running the interrupted code; prime's TUI would
+    // offer "wait / kill kernel" but over RPC there is no UI
+    // (chooseBusyKernelAction: hasUI=false → cancel), so EVERY later ipython
+    // call re-hits KernelBusyAfterInterruptError. pi is unaffected (its bash
+    // has a timeout param and abort_bash), hence the backend guard. The way
+    // out is 🧹 新会话: resetConversation respawns the agent, which recycles
+    // the kernel.
+    if (backend === 'prime' && m.includes('interrupted ipython cell is still running')) {
+        return 'IPython 内核仍被刚才中断的执行占用（busy kernel），后续每次 ipython 调用都会撞上同一个错误：' +
+            '点输入框左侧的 🧹 新会话重启内核即可继续（旧对话保留，卡住的内核随进程回收）。';
+    }
     return null;
 }
 

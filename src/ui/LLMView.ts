@@ -540,9 +540,13 @@ private deleteConversation(entry: SessionEntry): void {
             timestamp: new Date()
         });
         this.inputArea.setPromptValue('');
+        // Wording follows the RPC contract (prime docs/rpc.md:55): a steer is
+        // delivered after the CURRENT TOOL BATCH finishes — it rewrites the
+        // plan, it does NOT interrupt a running tool (the 2026-09-02 incident:
+        // "将打断当前动作" promised a stop that never comes during a stuck tool).
         new Notice(behavior === 'followUp'
             ? '📌 已排队，Pi 完成当前任务后会执行'
-            : '⚡ 已插话，将打断当前动作');
+            : '⚡ 已插话，将在当前工具批次结束后送达');
 
         this.llmService.sendRequest({
             prompt,
