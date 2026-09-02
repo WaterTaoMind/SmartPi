@@ -71,7 +71,7 @@ export class LLMSettingTab extends PluginSettingTab {
             .setName('Model')
             .setDesc('Model ID (provider-specific format).')
             .addText(text => text
-                .setPlaceholder('oc/x-preview-f-free')
+                .setPlaceholder('glm-5.3-flash')
                 .setValue(cfg.model)
                 .onChange(async (value) => {
                     if (value.trim().length > 0) {
