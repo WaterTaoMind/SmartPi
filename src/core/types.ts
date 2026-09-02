@@ -13,6 +13,9 @@ export interface PiModeConfig {
     autoApproveProjectTrust: boolean;      // Auto-approve project trust for .pi/ resources
     maxSessionAgeHours: number;            // Max hours to keep a Pi session alive (default 24)
     attachCurrentNote: boolean;            // Explicitly attach open note (+selection) as context (default false)
+    /** Seconds a tool may run with zero events before the stall warning fires
+     *  (default 300, 0 = never). Advisory only — SmartPi never auto-aborts. */
+    stallWarnSeconds: number;
 }
 
 /** UI metadata for one conversation, keyed by session id (SessionStore). */
@@ -69,7 +72,8 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
         extensionsDir: '',
         autoApproveProjectTrust: true,
         maxSessionAgeHours: 24,
-        attachCurrentNote: false
+        attachCurrentNote: false,
+        stallWarnSeconds: 300
     },
     conversations: {
         meta: {},
@@ -177,6 +181,21 @@ export type AgentThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' |
 export interface QueueState {
     steering: string[];
     followUp: string[];
+}
+
+/**
+ * One tool-stall tick delivered to the view's stall handler (StallWatcher).
+ * first=true is the single per-stuck-tool warning (Notice + OS notification);
+ * later ticks only refresh the elapsed-minutes status line.
+ */
+export interface StallWarningInfo {
+    toolName: string;
+    elapsedMs: number;
+    first: boolean;
+    /** Messages held behind the stuck tool (get_state sessionActions.queuedCount, mirrored-queue fallback, null when unknown). */
+    queuedCount: number | null;
+    /** Ready-to-render Chinese warning text (includes the tool name). */
+    message: string;
 }
 
 export interface ExtensionUIDialogRequest {

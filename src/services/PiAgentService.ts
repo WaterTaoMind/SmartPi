@@ -1,10 +1,11 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as readline from 'readline';
 import { App, MarkdownView } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState, AgentCommand, AgentModelInfo, AgentThinkingLevel } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState, AgentCommand, AgentModelInfo, AgentThinkingLevel, StallWarningInfo } from '../core/types';
 import { logger } from '../utils/smartLogger';
 import { PathResolver } from '../utils/pathUtils';
 import { friendlyAgentError, AGENT_ERROR_PREFIX } from '../utils/agentErrors';
+import { StallWatcher, StallWatchInfo } from './StallWatcher';
 import { getLoginShellEnv } from '../utils/loginShellEnv';
 import { SessionIndex } from '../sessions/SessionIndex';
 import * as path from 'path';
@@ -177,6 +178,16 @@ export class PiAgentService {
     private noRunWatchdog: ReturnType<typeof setTimeout> | null = null;
     private static NO_RUN_GRACE_MS = 3000;
 
+    // --- Tool stall watcher: a running tool emits NO events (protocol), so
+    // silence is indistinguishable from progress — the 2026-09-02 incident had
+    // ipython burning 98% CPU for an hour behind a frozen
+    // 「⚙ ipython（第 1 个工具）…」 line while user messages queued invisibly.
+    // After piModeConfig.stallWarnSeconds of silence, warn through
+    // onStallWarn ONCE per stuck tool, then per-refresh ticks for the elapsed
+    // line. Advisory only: nothing here can abort or kill anything.
+    private stallWatcher: StallWatcher;
+    private onStallWarn?: (info: StallWarningInfo) => void;
+
     // --- Prime deferred settle: agent_end marks ONE internal run (retry /
     // continuation / queued-action runs each emit their own agent_end), so the
     // request settles only after the stream goes quiet. Any new-run activity
@@ -189,6 +200,15 @@ export class PiAgentService {
     constructor(settings: LLMPluginSettings, private app?: App) {
         this.settings = settings;
         this.piConfig = settings.piModeConfig;
+        this.stallWatcher = new StallWatcher({
+            // Read through this.piConfig on every (re)schedule: a settings
+            // persist swaps piConfig but must not respawn the process.
+            getWarnMs: () => {
+                const seconds = this.piConfig.stallWarnSeconds ?? 300;
+                return seconds > 0 ? seconds * 1000 : 0;
+            },
+            onStall: (info) => { this.reportStall(info).catch(() => {}); },
+        });
     }
 
     /**
@@ -875,6 +895,7 @@ export class PiAgentService {
             this.rl = null;
         }
         this.cancelNoRunWatchdog();
+        this.stallWatcher.disarm();
         this.process = null;
         this.isReady = false;
     }
@@ -1131,6 +1152,7 @@ export class PiAgentService {
 
             case 'tool_execution_start':
                 logger.debug('🔧', `Pi tool start: ${event.toolName}`);
+                this.stallWatcher.arm(typeof event.toolName === 'string' ? event.toolName : 'tool');
                 if (this.currentToolStartCallback) {
                     this.currentToolStartCallback(event.toolName);
                 }
@@ -1138,6 +1160,7 @@ export class PiAgentService {
 
             case 'tool_execution_end':
                 logger.debug('✅', `Pi tool end: ${event.toolName} isError=${event.isError}`);
+                this.stallWatcher.disarm();
                 if (this.currentToolEndCallback) {
                     const resultStr = event.result ? (typeof event.result === 'string' ? event.result : JSON.stringify(event.result)) : undefined;
                     this.currentToolEndCallback(event.toolName, event.isError, resultStr);
@@ -1158,6 +1181,9 @@ export class PiAgentService {
                 break;
 
             case 'agent_end': {
+                // A finished run cannot contain a still-running tool; stop
+                // watching even if a tool_execution_end was lost.
+                this.stallWatcher.disarm();
                 // One low-level agent run finished — accumulate the final
                 // text snapshot (may be followed by queued continuations).
                 const { text, error } = this.extractRunInfo(event);
@@ -1292,6 +1318,12 @@ export class PiAgentService {
     private handleMessageUpdate(event: PiRPCEvent): void {
         const msgEvent = event.assistantMessageEvent;
         if (!msgEvent) return;
+
+        // Streaming means the pipeline is alive: while a tool is armed (the
+        // only case they interleave), push the stall warning back.
+        if (msgEvent.type === 'text_delta' || msgEvent.type === 'thinking_delta') {
+            this.stallWatcher.noteActivity();
+        }
 
         if (msgEvent.type === 'text_delta' && msgEvent.delta) {
             // Streamed output is run activity too - keep the watchdog from
@@ -1472,6 +1504,7 @@ export class PiAgentService {
     private settleRun(): void {
         this.cancelPrimeSettle();
         this.cancelNoRunWatchdog();
+        this.stallWatcher.disarm();
         const text = this.runFinalText || this.accumulatedText || '';
         const reqs = this.pendingRequests.splice(0);
         this.busy = false;
@@ -1495,6 +1528,7 @@ export class PiAgentService {
      */
     private failRun(error: Error): void {
         this.cancelNoRunWatchdog();
+        this.stallWatcher.disarm();
         const reqs = this.pendingRequests.splice(0);
         for (const r of reqs) r.reject(error);
     }
@@ -1509,6 +1543,7 @@ export class PiAgentService {
         // A prime settle pending on a run we just aborted must not fire later
         // and settle the follow-up run (queued messages survive the abort).
         this.cancelPrimeSettle();
+        this.stallWatcher.disarm();
         this.sendCommand({ type: 'abort' }).catch(() => {});
         this.failRun(new DOMException('Request cancelled', 'AbortError'));
     }
@@ -1541,6 +1576,56 @@ export class PiAgentService {
     /** UI hook: fired whenever the pending steer/follow-up queues change. */
     setQueueHandler(cb: (state: QueueState) => void): void {
         this.onQueueChange = cb;
+    }
+
+    /**
+     * UI hook: fired when an armed tool exceeds stallWarnSeconds of silence
+     * (first tick, exactly once per stuck tool), then again on each refresh
+     * tick while it stays stuck. View-level subscription (the queue-handler
+     * pattern): stall state belongs to the live process, not one request.
+     */
+    setStallHandler(cb: (info: StallWarningInfo) => void): void {
+        this.onStallWarn = cb;
+    }
+
+    /**
+     * Turn a watcher tick into user-facing text. The held-message count comes
+     * from the agent's authoritative get_state (sessionActions.queuedCount);
+     * failure degrades to the locally mirrored queue_update, and from there
+     * to omitting the clause entirely — the warning itself must never be
+     * gated on a successful fetch.
+     */
+    private async reportStall(watch: StallWatchInfo): Promise<void> {
+        const handler = this.onStallWarn;
+        if (!handler || this.stallWatcher.currentTool() !== watch.toolName) return;
+        let queuedCount: number | null = null;
+        try {
+            const response = await this.sendCommand({ type: 'get_state' }, 5000);
+            const qc = response.data?.sessionActions?.queuedCount;
+            if (typeof qc === 'number' && qc > 0) queuedCount = qc;
+        } catch (e) {
+            logger.debug('ℹ️', `stall check get_state failed: ${e}`);
+        }
+        if (queuedCount === null) {
+            const mirrored = this.queueState.steering.length + this.queueState.followUp.length;
+            if (mirrored > 0) queuedCount = mirrored;
+        }
+        // The tool may have ended while get_state was in flight — a warning
+        // about a finished tool would stick a false alert on the card.
+        if (this.stallWatcher.currentTool() !== watch.toolName) return;
+        const minutes = Math.floor(watch.elapsedMs / 60000);
+        const duration = minutes >= 1
+            ? `${minutes} 分钟`
+            : `${Math.max(1, Math.round(watch.elapsedMs / 1000))} 秒`;
+        let message = `⚠️ ${watch.toolName} 已运行 ${duration}，期间无任何输出`;
+        if (queuedCount !== null) message += `（${queuedCount} 条消息在等当前工具完成）`;
+        handler({
+            toolName: watch.toolName,
+            elapsedMs: watch.elapsedMs,
+            first: watch.first,
+            queuedCount,
+            message,
+        });
     }
 
     /**

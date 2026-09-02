@@ -1,5 +1,5 @@
 import { App } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, QueueState, AgentCommand, AgentModelInfo, AgentThinkingLevel } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, QueueState, StallWarningInfo, AgentCommand, AgentModelInfo, AgentThinkingLevel } from '../core/types';
 import { PiAgentService } from './PiAgentService';
 
 /**
@@ -39,6 +39,11 @@ export class LLMService {
     /** Subscribe to pending steer/follow-up queue changes. */
     setQueueHandler(cb: (state: QueueState) => void): void {
         this.piAgentService.setQueueHandler(cb);
+    }
+
+    /** Subscribe to tool-stall warnings (see StallWatcher; advisory only). */
+    setStallHandler(cb: (info: StallWarningInfo) => void): void {
+        this.piAgentService.setStallHandler(cb);
     }
 
     /** Subscribe to extension widget updates (ctx.ui.setWidget; null clears). */

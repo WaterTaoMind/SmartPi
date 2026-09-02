@@ -1,6 +1,6 @@
 import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
-import { AgentBackend, LLMRequest, RequestState, QueueState, SessionEntry } from '../core/types';
+import { AgentBackend, LLMRequest, RequestState, QueueState, StallWarningInfo, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
 import { InputArea } from './components/InputArea';
@@ -130,6 +130,22 @@ export class LLMView extends ItemView {
         // Pending steer/follow-up queue → hint above the input
         this.llmService.setQueueHandler((q: QueueState) => {
             this.inputArea.setQueueHint(q.steering.length, q.followUp.length);
+        });
+
+        // Tool stall warning: escalate the run-card status line, and on the
+        // first tick of each stuck tool fire an Obsidian Notice + OS
+        // notification (the same showOsNotification channel the completion
+        // alert uses, so the user's notification settings apply uniformly).
+        // Refresh ticks only update the elapsed-minutes line. Never aborts —
+        // the stop button stays the human's decision.
+        this.llmService.setStallHandler((info: StallWarningInfo) => {
+            if (this.runCardEl) {
+                this.chatHistory.updateRunStatus(this.runCardEl, info.message);
+            }
+            if (info.first) {
+                new Notice(info.message, 15000);
+                this.showOsNotification('SmartPi 工具疑似卡死', info.message);
+            }
         });
 
         // Extension UI bridge (view-level, survives runs): widgets render as

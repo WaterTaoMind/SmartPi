@@ -103,6 +103,20 @@ export class LLMSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 }));
 
+        new Setting(containerEl)
+            .setName('Stall Warn Seconds')
+            .setDesc('Warn (status line + notifications) when a tool runs this long with zero events — tool execution is silent by protocol, so a stuck tool otherwise looks identical to a slow one. 0 disables. Advisory only: SmartPi never auto-aborts a running tool.')
+            .addText(text => text
+                .setPlaceholder('300')
+                .setValue(String(cfg.stallWarnSeconds ?? 300))
+                .onChange(async (value) => {
+                    const seconds = parseInt(value.trim(), 10);
+                    if (Number.isFinite(seconds) && seconds >= 0) {
+                        cfg.stallWarnSeconds = seconds;
+                        await this.plugin.saveSettings();
+                    }
+                }));
+
         // Chat font scale. Base sizes already follow Obsidian's Appearance
         // font settings - this slider only nudges the chat relative to them.
         const ui = this.plugin.settings.uiPrefs;
