@@ -49,7 +49,10 @@ const PRIME_SETTLE_CANCEL_EVENTS = new Set([
     'auto_retry_start',
     'turn_start',
     'message_start',
-    'message_end',
+    // NOTE (2026-09-05): 'message_end' deliberately absent — a trailing
+    // message_end after the final agent_end would cancel a settle that
+    // nothing re-arms. Every genuine continuation also emits agent_start,
+    // which still cancels.
     'message_update',
     'tool_execution_start',
     'compaction_start',
@@ -156,9 +159,11 @@ export class PiAgentService {
     // in-flight sendRequest of that run resolves/rejects together at settled.
     private busy = false;
     private runFinalText = '';
-    private pendingRequests: Array<{ resolve: (v: LLMResponse) => void; reject: (e: Error) => void }> = [];
+    private pendingRequests: Array<{ resolve: (v: LLMResponse) => void; reject: (e: Error) => void; cleanup?: () => void }> = [];
     private queueState: QueueState = { steering: [], followUp: [] };
     private onQueueChange?: (state: QueueState) => void;
+    /** Dedupes concurrent ensureProcess() calls (two sendRequests racing on cold start). */
+    private ensureProcessPromise: Promise<void> | null = null;
 
     // --- Extension UI bridge (view-level, survives runs & respawns):
     // widgets/status are persistent UI state owned by extensions, not
@@ -196,6 +201,11 @@ export class PiAgentService {
     private primeSettleTimer: ReturnType<typeof setTimeout> | null = null;
     private primeLastRunText = '';
     private primeLastRunError: string | null = null;
+    // --- Settle-trace probes (prime only, logging only): anchors for the
+    // Δend / Δack / lateBy discriminators. No behavior reads these.
+    private lastAgentEndAt = 0;
+    private promptAckAt = 0;
+    private primeSettleArmedAt = 0;
 
     constructor(settings: LLMPluginSettings, private app?: App) {
         this.settings = settings;
@@ -469,12 +479,28 @@ export class PiAgentService {
     }
 
     /**
-     * Get or create the agent subprocess
+     * Get or create the agent subprocess (mutex: concurrent callers share one spawn).
      */
     private async ensureProcess(): Promise<void> {
         if (this.process && this.isReady && !this.isSessionStale()) {
             return;
         }
+        if (this.ensureProcessPromise) {
+            await this.ensureProcessPromise;
+            return;
+        }
+        this.ensureProcessPromise = this.doEnsureProcess();
+        try {
+            await this.ensureProcessPromise;
+        } finally {
+            this.ensureProcessPromise = null;
+        }
+    }
+
+    /**
+     * Get or create the agent subprocess
+     */
+    private async doEnsureProcess(): Promise<void> {
 
         // Shutdown stale process
         if (this.process) {
@@ -868,7 +894,10 @@ export class PiAgentService {
         // Reject all pending stream requests: the process is gone so no
         // run can ever produce a settled event.
         const reqs = this.pendingRequests.splice(0);
-        for (const r of reqs) r.reject(error);
+        for (const r of reqs) {
+            try { r.cleanup?.(); } catch { /* ignore */ }
+            r.reject(error);
+        }
         this.busy = false;
         this.runFinalText = '';
 
@@ -1097,7 +1126,31 @@ export class PiAgentService {
             });
 
             const line = JSON.stringify({ ...cmd, id });
-            this.process.stdin.write(line + '\n');
+            // stdin.write errors (EPIPE on dead process) must fail fast:
+            // otherwise the request hangs until its own timeout.
+            const proc = this.process;
+            try {
+                proc.stdin!.write(line + '\n', (err?: Error | null) => {
+                    if (err) {
+                        const p = this.pendingResponses.get(id);
+                        if (p) {
+                            this.pendingResponses.delete(id);
+                            p.reject(err instanceof Error ? err : new Error(String(err)));
+                        }
+                        try {
+                            if (proc) this.handleProcessDeath(err instanceof Error ? err : new Error(String(err)), proc);
+                        } catch { /* handleProcessDeath never throws */ }
+                    }
+                });
+            } catch (e) {
+                const p = this.pendingResponses.get(id);
+                if (p) {
+                    this.pendingResponses.delete(id);
+                    p.reject(e instanceof Error ? e : new Error(String(e)));
+                } else {
+                    reject(e instanceof Error ? e : new Error(String(e)));
+                }
+            }
         });
     }
 
@@ -1138,6 +1191,7 @@ export class PiAgentService {
      * Handle Pi events
      */
     private handleEvent(event: PiRPCEvent): void {
+        this.traceSettleEvent(event);
         // Prime-agent: a pending "end of run" settle is invalidated by any
         // event that signals another internal run is coming (retry, queued
         // action dispatch, compaction continuation). agent_end will re-arm it.
@@ -1174,6 +1228,17 @@ export class PiAgentService {
                 // agent refuses ("Agent is already processing"). Harmless for
                 // pi: its runs are prompt-driven and busy is already set.
                 this.busy = true;
+                // A text turn emits no tool events by protocol, so run-level
+                // silence previously had no observer (empty-reply stall). Arm
+                // the stall watcher for the run itself; deltas re-arm via
+                // noteActivity, agent_end disarms. Advisory only.
+                this.stallWatcher.arm('run');
+                // Post-settle autonomous run: settle cleared the stream/tool
+                // callbacks, so there is no live card to paint. Log loudly
+                // instead of streaming into the finalized card.
+                if (this.pendingRequests.length === 0 && !this.primeSettleTimer) {
+                    logger.warn('⚠️', 'orphan agent_start with no pending request (post-settle autonomous run?)');
+                }
                 // A real run started: the no-run watchdog's question ("will
                 // this prompt ever start a run?") is answered yes - the
                 // request settles normally at agent_settled / deferred settle.
@@ -1184,6 +1249,7 @@ export class PiAgentService {
                 // A finished run cannot contain a still-running tool; stop
                 // watching even if a tool_execution_end was lost.
                 this.stallWatcher.disarm();
+                this.lastAgentEndAt = Date.now();
                 // One low-level agent run finished — accumulate the final
                 // text snapshot (may be followed by queued continuations).
                 const { text, error } = this.extractRunInfo(event);
@@ -1248,6 +1314,9 @@ export class PiAgentService {
                 // must not fire afterwards and resolve nothing.
                 this.cancelPrimeSettle();
                 this.failRun(new Error(event.errorMessage || 'Pi error'));
+                // Same terminal-busy rationale as failRunFromError (no
+                // follow-up run; queued requests were already rejected).
+                this.busy = false;
                 break;
 
             case 'extension_ui_request': {
@@ -1379,7 +1448,13 @@ export class PiAgentService {
             return;
         }
         const line = JSON.stringify({ type: 'extension_ui_response', id, ...response });
-        this.process.stdin.write(line + '\n');
+        try {
+            this.process.stdin.write(line + '\n', (err?: Error | null) => {
+                if (err) logger.warn('⚠️', `UI response write failed (id=${id}): ${err}`);
+            });
+        } catch (e) {
+            logger.warn('⚠️', `UI response write threw (id=${id}): ${e}`);
+        }
         logger.debug('↩️', `UI response sent: id=${id} method=${response.value !== undefined ? 'value' : response.confirmed !== undefined ? 'confirmed' : 'cancelled'}`);
     }
 
@@ -1428,6 +1503,11 @@ export class PiAgentService {
             ? ' — 会话已达消息上限，点输入框左侧的 🧹 按钮开启新会话即可继续（旧记录保留）。'
             : '';
         this.failRun(new Error(`Pi agent run failed: ${runError}${hint}`));
+        // Terminal provider error: no settled/follow-up run follows (unlike
+        // abort, where queued messages survive). Without this the service
+        // stays busy and the next prompt is misrouted to steer/rejected —
+        // the retry button would look dead.
+        this.busy = false;
     }
 
     /**
@@ -1439,8 +1519,10 @@ export class PiAgentService {
      */
     private armPrimeSettle(): void {
         this.cancelPrimeSettle();
+        this.primeSettleArmedAt = Date.now();
         this.primeSettleTimer = setTimeout(() => {
             this.primeSettleTimer = null;
+            logger.debug('⏱️', `settle-trace fire lateBy=${Date.now() - this.primeSettleArmedAt - PRIME_SETTLE_GRACE_MS} pending=${this.pendingRequests.length}`);
             if (this.primeLastRunError && !this.primeLastRunText) {
                 this.failRunFromError(this.primeLastRunError);
                 // Terminal for prime: no settled event will follow, so the
@@ -1464,6 +1546,28 @@ export class PiAgentService {
             clearTimeout(this.primeSettleTimer);
             this.primeSettleTimer = null;
         }
+    }
+
+    /**
+     * Settle-trace probe (prime only, logging only — never branches).
+     * Grep the console for `settle-trace`: Δend at agent_start vs
+     * PRIME_SETTLE_GRACE_MS, Δack at agent_start vs NO_RUN_GRACE_MS.
+     * Compaction and auto-retry payloads ride along (bounded) so an
+     * unattested event (e.g. compaction_end) is observed in the wild
+     * before any code is written against it.
+     */
+    private traceSettleEvent(event: PiRPCEvent): void {
+        if (!this.isPrime || !this.busy) return;
+        const now = Date.now();
+        const dEnd = this.lastAgentEndAt > 0 ? now - this.lastAgentEndAt : -1;
+        const dAck = this.promptAckAt > 0 ? now - this.promptAckAt : -1;
+        const timer = this.primeSettleTimer ? 'armed' : 'none';
+        let extra = '';
+        if (event.type === 'compaction_start' || event.type === 'compaction_end'
+            || event.type === 'auto_retry_start' || event.type === 'auto_retry_end') {
+            try { extra = ` payload=${JSON.stringify(event).slice(0, 300)}`; } catch { /* ignore */ }
+        }
+        logger.debug('⏱️', `settle-trace ev=${event.type} Δend=${dEnd} Δack=${dAck} pending=${this.pendingRequests.length} timer=${timer}${extra}`);
     }
 
     /**
@@ -1505,6 +1609,14 @@ export class PiAgentService {
         this.cancelPrimeSettle();
         this.cancelNoRunWatchdog();
         this.stallWatcher.disarm();
+        // Orphan guard: a post-settle autonomous run must not paint the
+        // finalized card (previously only handleProcessDeath cleared these).
+        // currentDialogCallback deliberately survives — a trailing blocking
+        // dialog still needs a handler to unblock the agent.
+        this.currentStreamCallback = undefined;
+        this.currentToolStartCallback = undefined;
+        this.currentToolEndCallback = undefined;
+        this.currentNotifyCallback = undefined;
         const text = this.runFinalText || this.accumulatedText || '';
         const reqs = this.pendingRequests.splice(0);
         this.busy = false;
@@ -1516,6 +1628,7 @@ export class PiAgentService {
         // lazily) — pick up the now-authoritative session id/file for the UI.
         this.syncActiveSession().catch(() => {});
         for (const r of reqs) {
+            try { r.cleanup?.(); } catch { /* ignore */ }
             r.resolve({ result: text });
         }
     }
@@ -1530,7 +1643,10 @@ export class PiAgentService {
         this.cancelNoRunWatchdog();
         this.stallWatcher.disarm();
         const reqs = this.pendingRequests.splice(0);
-        for (const r of reqs) r.reject(error);
+        for (const r of reqs) {
+            try { r.cleanup?.(); } catch { /* ignore */ }
+            r.reject(error);
+        }
     }
 
     /**
@@ -1617,7 +1733,10 @@ export class PiAgentService {
         const duration = minutes >= 1
             ? `${minutes} 分钟`
             : `${Math.max(1, Math.round(watch.elapsedMs / 1000))} 秒`;
-        let message = `⚠️ ${watch.toolName} 已运行 ${duration}，期间无任何输出`;
+        // 'run' is the service-layer pseudo-tool for a silent text turn
+        // (armed on agent_start) — label it for humans, keep the key.
+        const toolLabel = watch.toolName === 'run' ? 'agent 回复' : watch.toolName;
+        let message = `⚠️ ${toolLabel} 已运行 ${duration}，期间无任何输出`;
         if (queuedCount !== null) message += `（${queuedCount} 条消息在等当前工具完成）`;
         handler({
             toolName: watch.toolName,
@@ -1787,10 +1906,18 @@ export class PiAgentService {
             this.currentSettledCallback = request.onSettled;
         }
 
+        // AbortSignal listeners leak across runs if never removed: a second
+        // abort (e.g. stop → retry → stop) would re-fire the first run's
+        // listener. Cleanup runs in settle/fail/death paths.
+        let abortCleanup: (() => void) | undefined;
         if (request.signal) {
-            request.signal.addEventListener('abort', () => {
+            if (request.signal.aborted) {
                 this.abortRun();
-            }, { once: true });
+            } else {
+                const onAbort = () => this.abortRun();
+                request.signal.addEventListener('abort', onAbort, { once: true });
+                abortCleanup = () => request.signal!.removeEventListener('abort', onAbort);
+            }
         }
 
         const reqType = wasBusy
@@ -1807,7 +1934,11 @@ export class PiAgentService {
         }
 
         return new Promise<LLMResponse>((resolve, reject) => {
-            const entry = { resolve, reject };
+            const entry = {
+                resolve: (v: LLMResponse) => { try { abortCleanup?.(); } catch { /* ignore */ } resolve(v); },
+                reject: (e: Error) => { try { abortCleanup?.(); } catch { /* ignore */ } reject(e); },
+                cleanup: abortCleanup,
+            };
             this.pendingRequests.push(entry);
             this.sendCommand(cmd, 60000)
                 .then((response) => {
@@ -1820,7 +1951,9 @@ export class PiAgentService {
                             this.busy = false;
                             this.cancelNoRunWatchdog();
                         }
-                        reject(new Error(response.error || `${reqType} command failed`));
+                        entry.reject(new Error(response.error || `${reqType} command failed`));
+                    } else if (reqType === 'prompt') {
+                        this.promptAckAt = Date.now();
                     }
                     // success: run is live; resolution happens at agent_settled
                 })
@@ -1831,7 +1964,7 @@ export class PiAgentService {
                         this.busy = false;
                         this.cancelNoRunWatchdog();
                     }
-                    reject(e);
+                    entry.reject(e instanceof Error ? e : new Error(String(e)));
                 });
         });
     }

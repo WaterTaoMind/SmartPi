@@ -1,0 +1,307 @@
+#!/usr/bin/env node
+/**
+ * settle-test.mjs — deterministic harness for the prime deferred-settle
+ * path (PiAgentService grace timer + cancel set + orphan guard) and the
+ * run-silence stall coverage.
+ *
+ * Repo tradition: no test framework — `npm run build` + script harnesses.
+ * Zero network, zero real agents: PiAgentService is bundled with esbuild
+ * (the `obsidian` import is stubbed at require time) and driven against a
+ * FAKE RPC agent — a shebang node script that speaks pi's line protocol
+ * (JSON events on stdout, commands recorded to a file from stdin).
+ *
+ * Fake-agent plumbing: the scenario is encoded in the prompt MESSAGE and all
+ * child-side logging goes to one fixed file — never env vars. Env would be
+ * poisoned: PiAgentService caches the login-shell env (getLoginShellEnv),
+ * whose capture inherits this harness's environment, so env-provided
+ * scenario/log knobs from the first spawn leak into every later one.
+ *
+ * Scenarios run CONCURRENTLY (each pins its command stream by child pid),
+ * total runtime well under 30s. Expected stdout:
+ *   PASS trailing-events-settle
+ *   PASS quiet-prompt-watchdog
+ *   PASS slow-start-no-early-fire
+ *   PASS run-silence-warns
+ *   PASS orphan-drops-silently
+ *   INFO compaction-probe=<resolved|hung>   (probe only: documents whether
+ *     compaction_end-without-continue exists in the wild; never fails)
+ * exit 0 only when all five PASS hold.
+ */
+import { build } from 'esbuild';
+import Module, { createRequire } from 'node:module';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// --- Bundle the service under test (obsidian stubbed at require time) ---
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpi-settle-'));
+const ioLog = '/tmp/smartpi-settle-harness-io.log';
+fs.rmSync(ioLog, { force: true });
+const entry = path.join(tmp, 'entry.ts');
+fs.writeFileSync(entry,
+    `export { PiAgentService } from ${JSON.stringify(path.join(ROOT, 'src', 'services', 'PiAgentService.ts'))};\n`);
+const bundlePath = path.join(tmp, 'service.cjs');
+await build({
+    entryPoints: [entry],
+    bundle: true,
+    platform: 'node',
+    format: 'cjs',
+    outfile: bundlePath,
+    external: ['obsidian'],
+    logLevel: 'silent',
+});
+const origLoad = Module._load;
+Module._load = function (request, ...rest) {
+    if (request === 'obsidian') {
+        return { App: class {}, MarkdownView: class {}, Notice: class {} };
+    }
+    return origLoad.call(this, request, ...rest);
+};
+const { PiAgentService } = createRequire(bundlePath)(bundlePath);
+
+// --- Fake RPC agent: scenario comes from the prompt message; stdin
+//     commands are journaled to a fixed file tagged with the child pid. ---
+const fakeAgent = path.join(tmp, 'fake-agent.cjs');
+fs.writeFileSync(fakeAgent, `#!/usr/bin/env node
+'use strict';
+const fs = require('fs');
+const readline = require('readline');
+const IO = '/tmp/smartpi-settle-harness-io.log';
+const record = (o) => fs.appendFileSync(IO, JSON.stringify(Object.assign({ pid: process.pid }, o)) + '\\n');
+record({ ev: 'born' });
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+const emit = (o, ms) => setTimeout(() => out(o), ms);
+const delta = (text, ms) => emit({ type: 'message_update',
+    assistantMessageEvent: { type: 'text_delta', delta: text } }, ms);
+const end = (text, ms) => emit({ type: 'agent_end',
+    messages: [{ role: 'assistant',
+        content: text ? [{ type: 'text', text }] : [] }] }, ms);
+const onPrompt = (message) => {
+    if (message.indexOf('scenario:trail') === 0) {
+        // Post-run trailing events that must NOT hold the settle open:
+        // message_end (dropped from the cancel set 2026-09-05), turn_end,
+        // empty queue cleanup, fire-and-forget setStatus.
+        emit({ type: 'agent_start' }, 30);
+        delta('A', 60);
+        end('A', 100);
+        emit({ type: 'message_end' }, 120);
+        emit({ type: 'turn_end' }, 130);
+        emit({ type: 'session_action_update', actions: { steering: [], followUps: [] } }, 140);
+        emit({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'k', statusText: 's' }, 160);
+    } else if (message.indexOf('scenario:quiet') === 0) {
+        // Pure ack, never a run: the no-run watchdog must resolve '' ~3s.
+    } else if (message.indexOf('scenario:slowstart') === 0) {
+        // Slow hook: agent_start at 2.5s must still beat the 3s watchdog.
+        emit({ type: 'agent_start' }, 2500);
+        delta('B', 2560);
+        end('B', 2600);
+    } else if (message.indexOf('scenario:runsilence') === 0) {
+        // Text turn with zero output: run-silence stall coverage.
+        emit({ type: 'agent_start' }, 30);
+    } else if (message.indexOf('scenario:orphan') === 0) {
+        emit({ type: 'agent_start' }, 30);
+        delta('A', 60);
+        end('A', 100);
+        // Post-settle autonomous run: must stream nowhere (callbacks
+        // cleared at settle) and resolve nothing further.
+        emit({ type: 'agent_start' }, 3200);
+        delta('ORPHAN', 3300);
+        end('ORPHAN', 3400);
+    } else if (message.indexOf('scenario:compactprobe') === 0) {
+        // PROBE (never asserted): does compaction_end-without-continue
+        // exist? If the fork never emits it, the request hangs here by
+        // design and the harness reports hung.
+        emit({ type: 'agent_start' }, 30);
+        delta('A', 60);
+        end('A', 100);
+        emit({ type: 'compaction_start' }, 150);
+        emit({ type: 'compaction_end', willRetry: false }, 450);
+    }
+};
+const rl = readline.createInterface({ input: process.stdin, terminal: false });
+rl.on('line', (line) => {
+    let cmd; try { cmd = JSON.parse(line); } catch { return; }
+    record({ ev: 'got', cmd });
+    if (cmd.type === 'get_state') {
+        out({ type: 'response', id: cmd.id, command: 'get_state', success: true,
+            data: { sessionId: 'fake-session', sessionFile: '/tmp/fake.jsonl',
+                sessionActions: { queuedCount: 0, steering: [], followUps: [] } } });
+    } else if (cmd.type === 'prompt') {
+        out({ type: 'response', id: cmd.id, command: 'prompt', success: true, data: {} });
+        onPrompt(String(cmd.message || ''));
+    } else if (cmd.id) {
+        out({ type: 'response', id: cmd.id, command: cmd.type, success: true, data: {} });
+    }
+});
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 10000); // stay alive while the silence is observed
+`);
+fs.chmodSync(fakeAgent, 0o755);
+
+function makeSettings(stallWarnSeconds) {
+    return {
+        piModeConfig: {
+            enabled: true,
+            agentBackend: 'prime',
+            piPath: fakeAgent,          // absolute configured path wins over PATH lookup
+            provider: 'fake',
+            model: 'fake',
+            sessionDir: path.join(tmp, 'sessions'),
+            extensionsDir: '',
+            autoApproveProjectTrust: true,
+            maxSessionAgeHours: 24,
+            attachCurrentNote: false,
+            stallWarnSeconds,
+        },
+        conversations: { meta: {}, lastActive: {} },
+        uiPrefs: { chatDisplayMode: 'concise', chatFontScale: 1 },
+    };
+}
+
+function readIo() {
+    try {
+        return fs.readFileSync(ioLog, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    } catch {
+        return [];
+    }
+}
+
+let tokenSeq = 0;
+async function drive(scenario, warnSeconds) {
+    const token = `${scenario}#${++tokenSeq}`;
+    const prompt = `scenario:${scenario}#${token}`;
+    const service = new PiAgentService(makeSettings(warnSeconds));
+    const chunks = [];
+    const warns = [];
+    service.setStallHandler((info) => warns.push(info));
+    const t0 = Date.now();
+    let resolutions = 0;
+    let lastText = null;
+    let resolveT = 0;
+    const done = service.sendRequest({
+        prompt,
+        onStreamChunk: (c) => chunks.push({ t: Date.now(), c }),
+    }).then(
+        (r) => { resolutions++; lastText = r.result; resolveT = Date.now(); },
+        (e) => { lastText = `REJECTED:${e && e.message}`; },
+    );
+    // Cold start (spawn + readiness probes) is async; gate the timing window
+    // on the prompt actually reaching a fake agent's stdin, and pin the
+    // scenario's command stream to that child's pid.
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+        const hit = readIo().find((r) => r.ev === 'got' && r.cmd && r.cmd.type === 'prompt'
+            && String(r.cmd.message || '').includes(token));
+        if (hit) {
+            const ackAt = Date.now();
+            return {
+                service, chunks, warns, done, token,
+                elapsed: () => Date.now() - t0,
+                // Latency anchor: cold start (spawn + login-shell env +
+                // readiness probes) is shared and slow under concurrency;
+                // threshold assertions must measure from prompt receipt.
+                ackLatency: () => resolveT > 0 ? resolveT - ackAt : Date.now() - ackAt,
+                result: () => ({ resolutions, lastText, resolveT }),
+                isBusy: () => service.isBusy(),
+                shutdown: () => service.shutdown(),
+            };
+        }
+        await sleep(50);
+    }
+    throw new Error(`fake agent (${token}) never received the prompt; io=${JSON.stringify(readIo())}`);
+}
+
+async function withTimeout(promise, ms, label) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timeout waiting for ${label}`)), ms);
+    });
+    try {
+        return await Promise.race([promise, timeout]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// Six scenarios, concurrent — each pins its own child pid.
+const [trail, quiet, slow, silent, orphan, probe] = await Promise.all([
+    drive('trail', 60),
+    drive('quiet', 60),
+    drive('slowstart', 60),
+    drive('runsilence', 1),
+    drive('orphan', 60),
+    drive('compactprobe', 60),
+]);
+
+// T-trail: trailing message_end/turn_end/empty-queue/setStatus must not
+// hold the settle open — resolves once with 'A' (~2s grace).
+await withTimeout(trail.done, 6000, 'trail resolve');
+const trailR = trail.result();
+const okTrail = trailR.resolutions === 1 && trailR.lastText === 'A';
+trail.shutdown();
+
+// T-quiet: pure ack resolves '' at ~3s via the no-run watchdog
+// (latency from prompt receipt — cold start is excluded, see drive).
+await withTimeout(quiet.done, 7000, 'quiet resolve');
+const quietR = quiet.result();
+const quietDt = quiet.ackLatency();
+const okQuiet = quietR.resolutions === 1 && quietR.lastText === '' && quietDt > 2500 && quietDt < 4500;
+quiet.shutdown();
+
+// T-slowstart: agent_start at 2.5s still beats the watchdog — exactly one
+// resolution, with the text (an early watchdog fire would resolve '' first).
+await withTimeout(slow.done, 8000, 'slowstart resolve');
+const slowR = slow.result();
+const slowDt = slow.ackLatency();
+const okSlow = slowR.resolutions === 1 && slowR.lastText === 'B' && slowDt > 4000 && slowDt < 7000;
+slow.shutdown();
+
+// T-runsilence: silent text turn warns once via the 'run' pseudo-tool.
+await sleep(2600);
+const firstTicks = silent.warns.filter((w) => w.first);
+const okSilent = firstTicks.length === 1 && firstTicks[0].toolName === 'run'
+    && silent.warns.length === 1;
+silent.shutdown();
+
+// T-orphan: post-settle run streams nowhere, resolves nothing further.
+await sleep(6500);
+const orphanR = orphan.result();
+const postChunks = orphan.chunks.filter((c) => orphanR.resolveT > 0 && c.t > orphanR.resolveT);
+const okOrphan = orphanR.resolutions === 1 && orphanR.lastText === 'A'
+    && postChunks.length === 0 && !orphan.isBusy();
+orphan.shutdown();
+
+// T-probe: INFO only — does compaction_end-without-continue resolve or hang?
+let probeOutcome = 'hung';
+try {
+    await withTimeout(probe.done, 5000, 'compactprobe resolve');
+    probeOutcome = `resolved=${JSON.stringify(probe.result().lastText)}`;
+} catch {
+    probeOutcome = 'hung';
+}
+probe.shutdown();
+
+const checks = [
+    ['trailing-events-settle', okTrail, `result=${JSON.stringify(trailR)}`],
+    ['quiet-prompt-watchdog', okQuiet, `result=${JSON.stringify(quietR)} ackDt=${quietDt}`],
+    ['slow-start-no-early-fire', okSlow, `result=${JSON.stringify(slowR)} ackDt=${slowDt}`],
+    ['run-silence-warns', okSilent, `warns=${JSON.stringify(silent.warns.map((w) => ({ first: w.first, tool: w.toolName, msg: w.message })))}`],
+    ['orphan-drops-silently', okOrphan, `result=${JSON.stringify(orphanR)} postChunks=${postChunks.length}`],
+];
+let failed = 0;
+for (const [name, ok, detail] of checks) {
+    if (ok) {
+        console.log(`PASS ${name}`);
+    } else {
+        console.log(`FAIL ${name}: ${detail}`);
+        failed++;
+    }
+}
+console.log(`INFO compaction-probe=${probeOutcome}`);
+fs.rmSync(tmp, { recursive: true, force: true });
+fs.rmSync(ioLog, { force: true });
+process.exit(failed ? 1 : 0);

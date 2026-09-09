@@ -34,6 +34,12 @@ export class ChatHistory {
     private emptyStateEl: HTMLElement | null = null;
     /** Called when an empty-state example chip is clicked (LLMView fills the input). */
     public onExampleClick: ((prompt: string) => void) | null = null;
+    /** Called when a retry/regenerate button is clicked (LLMView resends the prompt). */
+    public onRetry: ((prompt: string) => void) | null = null;
+    /** Throttled progressive-markdown timers per live run card (verbose mode). */
+    private progressiveTimers = new Map<HTMLElement, number>();
+    private lastProgressiveRender = new Map<HTMLElement, number>();
+    private static readonly PROGRESSIVE_THROTTLE_MS = 700;
 
     constructor(container: HTMLElement, private host: MarkdownHost) {
         this.container = container;
@@ -646,25 +652,83 @@ export class ChatHistory {
     }
 
     /**
-     * Append content to existing progress message
-     * Streams raw text transparently, deferring markdown rendering until completion
+     * Append content to existing progress message.
+     * Verbose mode renders markdown progressively (throttled): raw text shows
+     * instantly for liveness, then a scheduled pass replaces it with rendered
+     * markdown (tool entries preserved on top). Concise mode never calls this
+     * (status line only) — see updateRunStatus.
      */
     appendToProgressMessage(messageEl: HTMLElement, content: string): void {
         const textEl = messageEl.querySelector('.llm-progress-text');
-        if (textEl) {
-            // Store raw markdown for final rendering
-            const existingRawContent = messageEl.dataset.rawContent || '';
-            const newRawContent = existingRawContent + content;
-            messageEl.dataset.rawContent = newRawContent;
+        if (!textEl) return;
+        // Store raw markdown for final + progressive rendering
+        const existingRawContent = messageEl.dataset.rawContent || '';
+        const newRawContent = existingRawContent + content;
+        messageEl.dataset.rawContent = newRawContent;
 
-            // Append raw text as text node (no HTML interpretation)
-            // This is safe and shows streaming progress without formatting
+        if (messageEl.dataset.mdMode === '1') {
+            // Already switched to rendered body: just accumulate + reschedule.
+            this.scheduleProgressiveRender(messageEl);
+        } else {
+            // First bytes: raw text node for instant liveness, then schedule
+            // the switch to rendered markdown.
             const textNode = document.createTextNode(content);
             textEl.appendChild(textNode);
 
             // Force a repaint to ensure visibility
             messageEl.style.display = 'block';
             messageEl.offsetHeight; // Trigger reflow
+            this.scheduleProgressiveRender(messageEl);
+        }
+        this.throttledScrollToBottom();
+    }
+
+    /**
+     * Schedule a throttled progressive-markdown pass for a live run card.
+     * At most one pending timer per card; skips detached/finalized cards and
+     * overlapping renders (the next chunk reschedules).
+     */
+    private scheduleProgressiveRender(messageEl: HTMLElement): void {
+        if (!messageEl.isConnected) return;
+        if (!messageEl.hasClass('llm-progress-message')) return;
+        if (this.progressiveTimers.has(messageEl)) return;
+        const now = Date.now();
+        const last = this.lastProgressiveRender.get(messageEl) ?? 0;
+        const wait = now - last >= ChatHistory.PROGRESSIVE_THROTTLE_MS ? 150 : ChatHistory.PROGRESSIVE_THROTTLE_MS;
+        const timer = window.setTimeout(() => {
+            this.progressiveTimers.delete(messageEl);
+            void this.renderProgressiveMarkdown(messageEl);
+        }, wait);
+        this.progressiveTimers.set(messageEl, timer);
+    }
+
+    /**
+     * One progressive pass: tools stay on top, raw markdown renders below.
+     * Reuses the finalize layout so the live card converges on the final card.
+     */
+    private async renderProgressiveMarkdown(messageEl: HTMLElement): Promise<void> {
+        if (!messageEl.isConnected) return;
+        if (!messageEl.hasClass('llm-progress-message')) return;
+        if (messageEl.dataset.rendering === '1') {
+            // Overlap: drop this pass; the next scheduled chunk re-renders.
+            return;
+        }
+        const raw = messageEl.dataset.rawContent || '';
+        if (!raw.trim()) return;
+        const textEl = messageEl.querySelector('.llm-progress-text') as HTMLElement | null;
+        if (!textEl) return;
+        messageEl.dataset.rendering = '1';
+        try {
+            const toolEls = Array.from(textEl.querySelectorAll(':scope > .llm-tool-entry')) as HTMLElement[];
+            for (const t of toolEls) t.detach();
+            textEl.empty();
+            for (const t of toolEls) textEl.appendChild(t);
+            const bodyEl = textEl.createDiv({ cls: 'llm-stream-body' });
+            messageEl.dataset.mdMode = '1';
+            await this.renderMarkdownInto(bodyEl, raw);
+            this.lastProgressiveRender.set(messageEl, Date.now());
+        } finally {
+            delete messageEl.dataset.rendering;
         }
         this.throttledScrollToBottom();
     }
@@ -875,6 +939,19 @@ export class ChatHistory {
 
         // Reuse existing button creation logic
         this.createStandardActionButtons(actionContainer, content, 'message');
+    }
+
+    /**
+     * Retry/regenerate button (failed cards + live results): resends the prompt
+     * via onRetry. Text-labeled (not icon-only) so its purpose needs no tooltip
+     * guessing — writing-flow failures must be one-click recoverable.
+     */
+    public addRetryButton(messageEl: HTMLElement, prompt: string, label = '↻ 重试'): void {
+        let container = messageEl.querySelector(':scope > .llm-message-actions') as HTMLElement | null;
+        if (!container) container = messageEl.createDiv({ cls: 'llm-message-actions' });
+        const btn = container.createEl('button', { cls: 'llm-block-action llm-retry-action', text: label });
+        btn.setAttribute('title', '重新发送上一条消息');
+        btn.onclick = () => this.onRetry?.(prompt);
     }
 
     /**
@@ -1089,6 +1166,14 @@ export class ChatHistory {
      * the run (they render above the final text, matching live order).
      */
     public async finalizeRunCard(messageEl: HTMLElement, finalText: string): Promise<void> {
+        const timer = this.progressiveTimers.get(messageEl);
+        if (timer !== undefined) {
+            window.clearTimeout(timer);
+            this.progressiveTimers.delete(messageEl);
+        }
+        this.lastProgressiveRender.delete(messageEl);
+        delete messageEl.dataset.mdMode;
+        delete messageEl.dataset.rendering;
         messageEl.removeClass('llm-progress-message');
         const textEl = messageEl.querySelector('.llm-progress-text') as HTMLElement | null;
         if (!textEl) return;
@@ -1140,6 +1225,9 @@ export class ChatHistory {
     }
 
     clear() {
+        for (const timer of this.progressiveTimers.values()) window.clearTimeout(timer);
+        this.progressiveTimers.clear();
+        this.lastProgressiveRender.clear();
         this.messages = [];
         this.extWidgets.clear();
         this.container.empty();

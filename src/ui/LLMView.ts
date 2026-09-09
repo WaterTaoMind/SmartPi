@@ -41,6 +41,9 @@ export class LLMView extends ItemView {
     };
     private currentAbortController?: AbortController;
     private runCardEl: HTMLElement | null = null;
+    /** Monotonic run id: late deltas/stall ticks from an old run never touch the new card. */
+    private runSeq = 0;
+    private activeRunId = 0;
     /** Interval that flips the run card off "正在连接 agent…" once it is up. */
     private connectingPoll?: number;
     /** Guards startNewSession against re-entry (＋ is no longer modal-gated). */
@@ -67,6 +70,13 @@ export class LLMView extends ItemView {
     async onClose() {
         // Drop the panel's document-level Escape listener when the view goes away.
         this.conversationPanel?.hide();
+        this.invalidateRun();
+    }
+
+    /** Invalidate the active run card so late events never touch a rebound view. */
+    private invalidateRun(): void {
+        this.activeRunId = 0;
+        this.runCardEl = null;
         this.stopConnectingPoll();
     }
 
@@ -110,6 +120,13 @@ export class LLMView extends ItemView {
             this.inputArea.setPromptValue(prompt);
             this.inputArea.focus();
         };
+        this.chatHistory.onRetry = (prompt) => {
+            if (this.llmService.isBusy()) {
+                new Notice('Agent 正在处理，完成后再重试');
+                return;
+            }
+            void this.startNewRun(prompt);
+        };
 
         const inputContainer = chatContainer.createDiv();
         this.inputArea = new InputArea(inputContainer, this.app);
@@ -139,9 +156,10 @@ export class LLMView extends ItemView {
         // Refresh ticks only update the elapsed-minutes line. Never aborts —
         // the stop button stays the human's decision.
         this.llmService.setStallHandler((info: StallWarningInfo) => {
-            if (this.runCardEl) {
-                this.chatHistory.updateRunStatus(this.runCardEl, info.message);
-            }
+            // Stale tick from a previous run (clear/switch/new session since
+            // it armed): the card is gone or rebound — drop it.
+            if (!this.runCardEl || !this.runCardEl.isConnected) return;
+            this.chatHistory.updateRunStatus(this.runCardEl, info.message);
             if (info.first) {
                 new Notice(info.message, 15000);
                 this.showOsNotification('SmartPi 工具疑似卡死', info.message);
@@ -456,6 +474,7 @@ private async openConversation(entry: SessionEntry): Promise<void> {
     try {
         await this.llmService.switchToSession(entry.sessionId, entry.file);
         await this.plugin.sessionStore.setLastActive(this.backend(), entry.sessionId);
+        this.invalidateRun();
         this.chatHistory.clear();
         this.replaySessionFile(entry.file);
         this.conversationPanel.hide();
@@ -490,6 +509,7 @@ private deleteConversation(entry: SessionEntry): void {
             if (isActive) {
                 await this.llmService.forgetActiveSession();
                 await this.plugin.sessionStore.setLastActive(this.backend(), null);
+                this.invalidateRun();
                 this.chatHistory.clear();
             }
             this.conversationPanel.refresh();
@@ -583,6 +603,11 @@ private deleteConversation(entry: SessionEntry): void {
 
     private async startNewRun(prompt: string) {
         let streamingEl: HTMLElement | null = null;
+        // Own this run: late callbacks from a superseded run (clear/switch/new
+        // session raced a stream event) compare against activeRunId and drop.
+        const runId = ++this.runSeq;
+        this.activeRunId = runId;
+        const isCurrent = () => this.activeRunId === runId && !!streamingEl?.isConnected;
         try {
             this.currentAbortController = new AbortController();
             this.setLoading(true);
@@ -622,10 +647,11 @@ private deleteConversation(entry: SessionEntry): void {
                 this.chatHistory.updateRunStatus(streamingEl, up ? '正在思考…' : '正在连接 agent…');
                 if (!up) {
                     this.connectingPoll = window.setInterval(() => {
+                        if (runId !== this.activeRunId) { this.stopConnectingPoll(); return; }
                         if (!this.llmService.isAgentUp()) return;
                         this.stopConnectingPoll();
                         // Only if no run event has taken over the line yet.
-                        if (!streamedOnce && toolCount === 0 && streamingEl) {
+                        if (!streamedOnce && toolCount === 0 && streamingEl?.isConnected) {
                             this.chatHistory.updateRunStatus(streamingEl, '正在思考…');
                         }
                     }, 500);
@@ -636,6 +662,7 @@ private deleteConversation(entry: SessionEntry): void {
                 prompt,
                 signal: this.currentAbortController.signal,
                 onStreamChunk: (chunk: string) => {
+                    if (!isCurrent()) return;
                     accumulated += chunk;
                     this.stopConnectingPoll();
                     if (concise) {
@@ -648,6 +675,7 @@ private deleteConversation(entry: SessionEntry): void {
                     }
                 },
                 onToolStart: (toolName: string) => {
+                    if (!isCurrent()) return;
                     this.stopConnectingPoll();
                     if (concise) {
                         toolCount++;
@@ -657,6 +685,7 @@ private deleteConversation(entry: SessionEntry): void {
                     }
                 },
                 onToolEnd: (toolName: string, isError: boolean, result?: string) => {
+                    if (!isCurrent()) return;
                     if (!concise) {
                         this.chatHistory.appendToolCall(streamingEl!, toolName, isError, result);
                     }
@@ -688,6 +717,8 @@ private deleteConversation(entry: SessionEntry): void {
             // tool-trace lines preserved above the final text, action buttons.
             await this.chatHistory.finalizeRunCard(streamingEl, finalText);
             this.chatHistory.addActionButtonsToMessage(streamingEl, finalText);
+            // Writing-flow recoverability: one-click resend of the same prompt.
+            this.chatHistory.addRetryButton(streamingEl, prompt, '↻ 重新生成');
 
             // Completion notification, AFTER the UI is truly done: the run card
             // is finalized and any extension widget (final-summary's card) has
@@ -704,7 +735,10 @@ private deleteConversation(entry: SessionEntry): void {
         } catch (error) {
             // Finalize the streaming card so it doesn't stay in the
             // spinning "running" state after a failure or cancel.
-            if (streamingEl) {
+            // Skip card mutation for a superseded run (clear/switch since):
+            // the element is detached or rebound, painting on it is a ghost.
+            const cardLive = !!streamingEl?.isConnected && this.activeRunId === runId;
+            if (streamingEl && cardLive) {
                 streamingEl.removeClass('llm-progress-message');
                 const textEl = streamingEl.querySelector('.llm-progress-text');
                 if (textEl && !textEl.textContent) {
@@ -713,6 +747,11 @@ private deleteConversation(entry: SessionEntry): void {
                         : 'Request failed: ' + friendlyAgentError(error, this.backend())}`;
                 }
                 streamingEl.addClass('llm-progress-complete');
+                // Non-cancel failures are one-click recoverable (long writing
+                // outputs must not require retyping). Cancel needs no retry.
+                if (error.name !== 'AbortError') {
+                    this.chatHistory.addRetryButton(streamingEl, prompt);
+                }
             }
             if (error.name === 'AbortError') {
                 this.inputArea.showCancelled();
@@ -725,11 +764,12 @@ private deleteConversation(entry: SessionEntry): void {
             this.stopConnectingPoll();
             this.currentAbortController = undefined;
             this.setLoading(false);
-            // Run is settled (or failed/cancelled): drop the reference so a
-            // subsequent startNewRun starts fresh. Late stream deltas after
-            // this point are impossible - settleRun/failRun already resolved
-            // every pending request of this run.
-            this.runCardEl = null;
+            // Only the owning run drops the reference: a newer run (or an
+            // invalidated view after clear/switch) must keep its own card.
+            if (this.activeRunId === runId) {
+                this.activeRunId = 0;
+                this.runCardEl = null;
+            }
         }
     }
 
@@ -894,6 +934,7 @@ private async handleDialogRequest(req: any): Promise<any> {
             // A brand-new conversation: clear the persisted pointer (its
             // id is only learned after the first prompt).
             await this.plugin.sessionStore.setLastActive(this.backend(), null);
+            this.invalidateRun();
             this.chatHistory.clear();
             this.chatHistory.showEmptyState();
             this.conversationPanel.refresh();
