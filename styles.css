@@ -2328,6 +2328,62 @@ body {
   text-overflow: ellipsis;
 }
 
+/* Inline "/" slash-command suggestions: fixed-position popup anchored to the
+   chat textarea (flips above when the dock sits at the window bottom).
+   Colors/borders/backgrounds strictly via Obsidian variables, like the rest. */
+.llm-command-suggest {
+  position: fixed;
+  z-index: 40;
+  display: none;
+  overflow-y: auto;
+  padding: var(--size-4-1);
+  background: var(--background-primary);
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m);
+  box-shadow: var(--shadow-m);
+}
+
+.llm-command-suggest-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: var(--size-4-1) var(--size-4-2);
+  border-radius: var(--radius-s);
+  cursor: pointer;
+}
+
+.llm-command-suggest-item.is-selected {
+  background: var(--interactive-hover);
+}
+
+.llm-command-suggest-title {
+  display: flex;
+  align-items: baseline;
+  gap: var(--size-4-2);
+}
+
+.llm-command-suggest-name {
+  font-size: var(--font-ui-small);
+  font-family: var(--font-monospace);
+  color: var(--text-normal);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.llm-command-suggest-source {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+}
+
+.llm-command-suggest-desc {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Model picker (set_model bridge): same density as the command picker */
 .llm-model-picker-item {
   display: flex;

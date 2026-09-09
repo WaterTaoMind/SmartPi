@@ -1,5 +1,8 @@
 import { App } from 'obsidian';
 import { SendIcon, StopIcon, NewSessionIcon, HistoryIcon, EyeIcon } from '../../constants/icons';
+import { AgentCommand } from '../../core/types';
+import { CommandSuggestPopup } from './CommandSuggestPopup';
+import { applyCommand, filterCommands, findSlashTrigger, SlashTrigger } from '../commandSuggest';
 
 /**
  * SmartPi input area — Pi-only.
@@ -31,7 +34,16 @@ export class InputArea {
     private extStatuses = new Map<string, string>();
     private mode: 'kick' | 'queue' = 'kick';
 
+    // Inline "/" command suggestions (pure logic in ../commandSuggest).
+    private slashPopup = new CommandSuggestPopup();
+    private slashCommands: AgentCommand[] = [];
+    private slashTrigger: SlashTrigger | null = null;
+    // Token the user Esc'd on — stays closed until the token changes.
+    private slashDismissedKey: string | null = null;
+
     public onSendMessage: () => void = () => {};
+    /** Fires when a slash trigger appears but no commands are loaded yet. */
+    public onNeedSlashCommands: () => void = () => {};
     public onSendAsQueue: () => void = () => {};
     public onCancelRequest: () => void = () => {};
     public onNewSession: () => void = () => {};
@@ -57,7 +69,7 @@ export class InputArea {
             cls: 'llm-unified-prompt-input',
             attr: {
                 rows: '2',
-                placeholder: 'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note / @clipboard)'
+                placeholder: 'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note / /命令)'
             }
         });
 
@@ -124,7 +136,41 @@ export class InputArea {
             }
         });
 
+        // Inline "/" suggestions: while the popup is open its keys take
+        // precedence over the plain-chat behaviors (Enter INSERTS, never
+        // sends). e.isComposing guard keeps CJK IME candidate keys ours.
         this.promptInput.addEventListener('keydown', (e: KeyboardEvent) => {
+            if (this.slashPopup.isOpen() && !e.isComposing) {
+                if (e.key === 'ArrowDown') {
+                    e.preventDefault();
+                    this.slashPopup.moveDown();
+                    return;
+                }
+                if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    this.slashPopup.moveUp();
+                    return;
+                }
+                if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.altKey)) {
+                    e.preventDefault();
+                    const command = this.slashPopup.getSelected();
+                    if (command) this.acceptSlashCommand(command);
+                    return;
+                }
+                if (e.key === 'Escape') {
+                    // Close only — the text is untouched. Remember the token
+                    // so the keyup refresh below does not instantly re-open.
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (this.slashTrigger) {
+                        const t = this.slashTrigger;
+                        this.slashDismissedKey = `${t.start}:${t.end}:${t.query}`;
+                    }
+                    this.slashPopup.hide();
+                    this.slashTrigger = null;
+                    return;
+                }
+            }
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 if (e.altKey) {
@@ -135,6 +181,88 @@ export class InputArea {
                 }
             }
         });
+
+        // Caret/text movement that does NOT fire 'input' (arrows, Home/End,
+        // clicks) must re-evaluate the trigger too.
+        this.promptInput.addEventListener('input', () => this.refreshSlashSuggest());
+        this.promptInput.addEventListener('keyup', () => this.refreshSlashSuggest());
+        this.promptInput.addEventListener('click', () => this.refreshSlashSuggest());
+        // Clicks outside the textarea close the popup; row clicks never blur
+        // here because the popup prevents mousedown default.
+        this.promptInput.addEventListener('focusout', () => this.closeSlashPopup());
+        this.slashPopup.onPick = (command) => this.acceptSlashCommand(command);
+    }
+
+    /** Inject the command list (getAgentCommands) for inline "/" suggestions. */
+    setCommands(commands: AgentCommand[]): void {
+        this.slashCommands = commands;
+        // A popup may already be pending (user typed "/" before the load
+        // resolved); re-evaluate so it appears without another keystroke.
+        this.refreshSlashSuggest();
+    }
+
+    /** Decide open/close/refresh from the caret position. Cheap, called on every trigger point. */
+    private refreshSlashSuggest(): void {
+        const text = this.promptInput.value;
+        const caret = this.promptInput.selectionStart ?? text.length;
+        const trigger = findSlashTrigger(text, caret);
+        if (!trigger) {
+            this.closeSlashPopup();
+            return;
+        }
+        if (this.slashCommands.length === 0) {
+            // First "/" of the session: ask the host for the list (lazy, so
+            // no agent spawn happens just because the panel opened). Until
+            // it arrives there is simply no popup — never an error.
+            this.closeSlashPopup();
+            this.onNeedSlashCommands();
+            return;
+        }
+        if (this.slashDismissedKey === `${trigger.start}:${caret}:${trigger.query}`) {
+            return; // user Esc'd this exact token — stay closed
+        }
+        const current = this.slashTrigger;
+        if (this.slashPopup.isOpen() && current
+            && current.start === trigger.start && current.end === trigger.end
+            && current.query === trigger.query) {
+            return; // unchanged state — keep selection (arrows moved it)
+        }
+        const items = filterCommands(this.slashCommands, trigger.query);
+        if (items.length === 0) {
+            this.slashPopup.hide();
+            this.slashTrigger = null;
+            return;
+        }
+        this.slashTrigger = trigger;
+        this.slashPopup.show(items, this.promptInput.getBoundingClientRect());
+    }
+
+    /** Replace the trigger token with "/<name> " and park the caret after the space. */
+    private acceptSlashCommand(command: AgentCommand): void {
+        const trigger = this.slashTrigger;
+        if (!trigger) {
+            this.closeSlashPopup();
+            return;
+        }
+        const text = this.promptInput.value;
+        const caret = this.promptInput.selectionStart ?? text.length;
+        const result = applyCommand(text, caret, trigger, command.name);
+        this.promptInput.value = result.text;
+        this.promptInput.focus();
+        this.promptInput.setSelectionRange(result.caret, result.caret);
+        this.slashDismissedKey = null;
+        this.closeSlashPopup();
+    }
+
+    private closeSlashPopup(): void {
+        this.slashPopup.hide();
+        this.slashTrigger = null;
+        this.slashDismissedKey = null;
+    }
+
+    /** Release the body-level popup element (view teardown). */
+    destroy(): void {
+        this.slashPopup.destroy();
     }
 
     /** Current delivery mode as understood by the caller: kick → 'steer', queue → 'followUp'. */
@@ -182,6 +310,9 @@ export class InputArea {
 
     setPromptValue(value: string): void {
         this.promptInput.value = value;
+        // Programmatic rewrites (send-clear, prefill, example click) bypass
+        // 'input' — drop any stale popup.
+        this.closeSlashPopup();
     }
 
     /** Disable ＋ while a session reset is in flight (it can take minutes). */
@@ -191,6 +322,7 @@ export class InputArea {
 
     setLoading(loading: boolean): void {
         this.loading = loading;
+        this.closeSlashPopup();
         this.newSessionBtn.disabled = loading; // never reset mid-run
         if (loading) {
             this.sendButton.innerHTML = StopIcon;
@@ -205,7 +337,7 @@ export class InputArea {
             this.sendButton.classList.remove('llm-button-processing');
             this.modeToggleEl.style.display = 'none';
             this.promptInput.setAttribute('placeholder',
-                'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note / @clipboard)');
+                'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note / /命令)');
             this.statusEl.empty();
         }
     }

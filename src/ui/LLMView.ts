@@ -70,7 +70,28 @@ export class LLMView extends ItemView {
     async onClose() {
         // Drop the panel's document-level Escape listener when the view goes away.
         this.conversationPanel?.hide();
+        this.inputArea?.destroy(); // body-level slash popup
         this.invalidateRun();
+    }
+
+    /**
+     * Lazy one-shot load of agent commands for the inline "/" suggestion
+     * popup. Silent by design: while loading/failed there is simply no
+     * popup, and sending is unaffected (a failed load is not retried for
+     * this view's lifetime — retrying on every keystroke would hammer a
+     * broken daemon).
+     */
+    private slashCommandsState: 'idle' | 'loading' | 'ready' | 'failed' = 'idle';
+    private async ensureSlashCommands(): Promise<void> {
+        if (this.slashCommandsState !== 'idle') return;
+        this.slashCommandsState = 'loading';
+        try {
+            const commands = await this.llmService.getAgentCommands();
+            this.slashCommandsState = 'ready';
+            this.inputArea.setCommands(commands);
+        } catch {
+            this.slashCommandsState = 'failed';
+        }
     }
 
     /** Invalidate the active run card so late events never touch a rebound view. */
@@ -130,6 +151,10 @@ export class LLMView extends ItemView {
 
         const inputContainer = chatContainer.createDiv();
         this.inputArea = new InputArea(inputContainer, this.app);
+        // Inline "/" suggestions need get_commands, which lazily SPAWNS the
+        // agent — so it must not run at panel open. InputArea fires this the
+        // first time the user actually types "/".
+        this.inputArea.onNeedSlashCommands = () => { void this.ensureSlashCommands(); };
 
         // Conversation list sheet (overlays the chat area)
         this.conversationPanel = new ConversationPanel(chatContainer, {
