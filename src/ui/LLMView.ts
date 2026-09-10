@@ -1,5 +1,7 @@
-import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App } from 'obsidian';
+import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App, TFile, TAbstractFile } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
+import { toolLabel } from './toolPresentation';
+import { ArtifactChange, filterRunArtifacts } from './runArtifacts';
 import { AgentBackend, LLMRequest, RequestState, QueueState, StallWarningInfo, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
@@ -628,6 +630,9 @@ private deleteConversation(entry: SessionEntry): void {
 
     private async startNewRun(prompt: string) {
         let streamingEl: HTMLElement | null = null;
+        // Deliverable C: vault listeners for the live output list, torn down
+        // in `finally` so collection never outlives the run (增量、非轮询).
+        let stopArtifactCollector: (() => void) | null = null;
         // Own this run: late callbacks from a superseded run (clear/switch/new
         // session raced a stream event) compare against activeRunId and drop.
         const runId = ++this.runSeq;
@@ -651,6 +656,7 @@ private deleteConversation(entry: SessionEntry): void {
             // Streaming assistant card (chat style: no mode badge)
             streamingEl = this.chatHistory.addProgressMessage('', 'chat');
             this.runCardEl = streamingEl;
+            stopArtifactCollector = this.startRunArtifactCollector(streamingEl, isCurrent);
             let accumulated = '';
             // Concise mode: process output collapses to ONE status line
             // (tool progress / "generating"), only the final result renders.
@@ -660,6 +666,10 @@ private deleteConversation(entry: SessionEntry): void {
             const concise = this.displayMode() === 'concise';
             let streamedOnce = false;
             let toolCount = 0;
+            // Verbose trace: the start line computed the label from args; the
+            // end line only carries toolCallId, so pair via this map (the
+            // reason tool_execution_end needed toolCallId threaded through).
+            const toolLabels = new Map<string, string>();
             if (concise) {
                 // Immediate liveness cue: the card never renders as an empty
                 // shell while waiting for the first token or tool call.
@@ -699,20 +709,26 @@ private deleteConversation(entry: SessionEntry): void {
                         this.chatHistory.appendToProgressMessage(streamingEl!, chunk);
                     }
                 },
-                onToolStart: (toolName: string) => {
+                onToolStart: (toolName: string, toolCallId: string, args: unknown) => {
                     if (!isCurrent()) return;
                     this.stopConnectingPoll();
+                    // args arrive raw from the RPC payload; ALL display
+                    // shaping happens in toolPresentation.ts.
+                    const label = toolLabel(toolName, args);
                     if (concise) {
                         toolCount++;
-                        this.chatHistory.updateRunStatus(streamingEl!, `⚙ ${toolName}（第 ${toolCount} 个工具）…`);
+                        this.chatHistory.updateRunStatus(streamingEl!, `⚙ ${label} · 第 ${toolCount} 步…`);
                     } else {
-                        this.chatHistory.appendToolCall(streamingEl!, toolName, false);
+                        if (toolCallId) toolLabels.set(toolCallId, label);
+                        this.chatHistory.appendToolCall(streamingEl!, label, false);
                     }
                 },
-                onToolEnd: (toolName: string, isError: boolean, result?: string) => {
+                onToolEnd: (toolName: string, isError: boolean, result?: string, toolCallId?: string) => {
                     if (!isCurrent()) return;
                     if (!concise) {
-                        this.chatHistory.appendToolCall(streamingEl!, toolName, isError, result);
+                        const label = (toolCallId && toolLabels.get(toolCallId)) || toolLabel(toolName, undefined);
+                        if (toolCallId) toolLabels.delete(toolCallId);
+                        this.chatHistory.appendToolCall(streamingEl!, label, isError, result);
                     }
                 },
                 onDialogRequest: async (req) => this.handleDialogRequest(req),
@@ -786,6 +802,13 @@ private deleteConversation(entry: SessionEntry): void {
                 new Notice('SmartPi request failed: ' + friendlyAgentError(error, this.backend()));
             }
         } finally {
+            // Stop collecting the moment this run is done/cancelled/superseded;
+            // the artifact block already painted on the card stays there
+            // (finalizeRunCard preserves it — closing evidence).
+            if (stopArtifactCollector) {
+                stopArtifactCollector();
+                stopArtifactCollector = null;
+            }
             this.stopConnectingPoll();
             this.currentAbortController = undefined;
             this.setLoading(false);
@@ -796,6 +819,38 @@ private deleteConversation(entry: SessionEntry): void {
                 this.runCardEl = null;
             }
         }
+    }
+
+    /**
+     * Deliverable C: real-time output collection for THIS run's card.
+     * Obsidian-native vault create/modify events (P2: native first) are
+     * attached only for the run's lifetime — no polling loops, no vault
+     * scans. Every .md touch becomes an {path, mtimeMs} sample;
+     * filterRunArtifacts (pure, tested offline) decides what counts as
+     * this run's output. Returns a dispose fn; startNewRun calls it in
+     * `finally`, so a cancelled/superseded run stops collecting instantly.
+     */
+    private startRunArtifactCollector(streamingEl: HTMLElement, isCurrent: () => boolean): () => void {
+        const runStartMs = Date.now();
+        const changes: ArtifactChange[] = [];
+        const handler = (file: TAbstractFile): void => {
+            // Folder events fire too; only markdown files can be artifacts.
+            if (!(file instanceof TFile)) return;
+            if (!file.path.toLowerCase().endsWith('.md')) return;
+            changes.push({ path: file.path, mtimeMs: file.stat.mtime }); // Obsidian reports mtime in ms
+            if (!isCurrent()) return;
+            const { files, overflow } = filterRunArtifacts({ changes, runStartMs });
+            // Reuse the existing opener — no bespoke workspace logic here.
+            this.chatHistory.updateRunArtifacts(streamingEl, files, overflow,
+                (p) => this.openNoteInWorkspace(p));
+        };
+        const refs = [
+            this.app.vault.on('create', handler),
+            this.app.vault.on('modify', handler),
+        ];
+        return () => {
+            for (const ref of refs) this.app.vault.offref(ref);
+        };
     }
 
 private async handleDialogRequest(req: any): Promise<any> {

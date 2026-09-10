@@ -1,0 +1,135 @@
+/**
+ * runArtifacts — pure filter turning "files touched during a run" into the
+ * run card's real-time output list (任务卡 2026-09-10, deliverable C).
+ *
+ * No Obsidian, no fs: the caller (LLMView) collects {path, mtimeMs} from
+ * native vault create/modify events while a run is live; every rule about
+ * what counts as an artifact of THIS run lives here, testable offline
+ * (scripts/run-artifacts-test.mjs).
+ *
+ * Rules (card spec):
+ * - `.md` only; mtimeMs >= runStartMs (anything older is not this run's work)
+ * - inside the roots: AgentOutputs/ recursive + vault-root *.md NON-recursive
+ *   (a same-named file in some other folder is NOT a root-level output)
+ * - any path segment matching an exclusion directory kills it (.obsidian/,
+ *   node_modules/, TaskNotes/, …)
+ * - dedupe by path (newest mtime wins), sort by mtime ascending (write order
+ *   = display order), cap the visible list; the overflow count is reported
+ *   separately so the UI can show "+N" instead of silently truncating.
+ */
+
+/** One observed file touch (vault-relative path + modification time in ms). */
+export interface ArtifactChange {
+    path: string;
+    mtimeMs: number;
+}
+
+/**
+ * A watched root. `dir` is vault-relative ('' = the vault root itself).
+ * Non-recursive roots match only files directly inside them.
+ */
+export interface ArtifactRoot {
+    dir: string;
+    recursive: boolean;
+}
+
+export interface RunArtifactInput {
+    changes: ArtifactChange[];
+    runStartMs: number;
+    roots?: ArtifactRoot[];
+    exclusions?: string[];
+    cap?: number;
+}
+
+export interface RunArtifactResult {
+    /** Vault-relative .md paths, oldest-mtime first, at most `cap` entries. */
+    files: string[];
+    /** How many additional qualifying files did not fit under the cap. */
+    overflow: number;
+}
+
+/** Default roots per card: AgentOutputs/ recursive + vault root *.md non-recursive. */
+export const DEFAULT_ARTIFACT_ROOTS: ArtifactRoot[] = [
+    { dir: 'AgentOutputs', recursive: true },
+    { dir: '', recursive: false },
+];
+
+/** Default excluded directories (any path segment), mirrors the bounded-scan precedent. */
+export const DEFAULT_ARTIFACT_EXCLUSIONS: string[] = [
+    '.pi-sessions', '.obsidian', '.trash', 'node_modules', '.git',
+    'Clippings', 'wiki', 'AgentMemory', 'TaskNotes',
+];
+
+const DEFAULT_CAP = 20;
+
+/**
+ * Normalize to a clean vault-relative path, or null when the path cannot be
+ * interpreted as one (empty, absolute-outside via '..', drive letters).
+ * Tolerates './', leading '/', and Windows separators defensively — callers
+ * pass TFile.path which is already normalized, but the function must never
+ * throw on garbage.
+ */
+function normalizeVaultPath(raw: string): string | null {
+    let p = raw.trim().replace(/\\/g, '/');
+    while (p.startsWith('./')) p = p.slice(2);
+    if (p.startsWith('/')) p = p.replace(/^\/+/, '');
+    if (!p) return null;
+    const segments = p.split('/').filter((s) => s.length > 0 && s !== '.');
+    if (segments.length === 0) return null;
+    // '..' means the file lives above the vault root — never an artifact.
+    if (segments.some((s) => s === '..')) return null;
+    return segments.join('/');
+}
+
+function isInsideRoot(segments: string[], root: ArtifactRoot): boolean {
+    const rootDir = normalizeVaultPath(root.dir || '') ?? '';
+    if (rootDir === '') {
+        // Vault root, non-recursive semantics for the default set: a root
+        // entry only ever owns top-level files.
+        return segments.length === 1;
+    }
+    const rootSegments = rootDir.split('/');
+    if (segments.length <= rootSegments.length) return false;
+    for (let i = 0; i < rootSegments.length; i++) {
+        if (segments[i] !== rootSegments[i]) return false;
+    }
+    if (root.recursive) return true;
+    return segments.length === rootSegments.length + 1;
+}
+
+/**
+ * Filter observed changes down to this run's markdown outputs, newest-touched
+ * files never displacing the write-order sort, duplicates collapsed per path.
+ * Must never throw: malformed entries are skipped, not fatal.
+ */
+export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
+    const empty: RunArtifactResult = { files: [], overflow: 0 };
+    if (!input || typeof input !== 'object') return empty;
+    if (typeof input.runStartMs !== 'number' || !Number.isFinite(input.runStartMs)) return empty;
+    const changes = Array.isArray(input.changes) ? input.changes : [];
+    const roots = Array.isArray(input.roots) && input.roots.length > 0 ? input.roots : DEFAULT_ARTIFACT_ROOTS;
+    const exclusions = new Set(Array.isArray(input.exclusions) ? input.exclusions : DEFAULT_ARTIFACT_EXCLUSIONS);
+    const cap = Number.isFinite(input.cap) && (input.cap as number) >= 0 ? (input.cap as number) : DEFAULT_CAP;
+
+    // path -> newest mtime seen for it (dedupe keeps the freshest touch).
+    const newestTouch = new Map<string, number>();
+    for (const change of changes) {
+        if (!change || typeof change.path !== 'string' || typeof change.mtimeMs !== 'number') continue;
+        if (!Number.isFinite(change.mtimeMs) || change.mtimeMs < input.runStartMs) continue;
+        const rel = normalizeVaultPath(change.path);
+        if (!rel) continue;
+        if (!rel.toLowerCase().endsWith('.md')) continue;
+        const segments = rel.split('/');
+        // The file itself is the last segment; exclusions are DIRECTORY names.
+        if (segments.slice(0, -1).some((segment) => exclusions.has(segment))) continue;
+        if (!roots.some((root) => root && isInsideRoot(segments, root))) continue;
+        const seen = newestTouch.get(rel);
+        if (seen === undefined || change.mtimeMs > seen) newestTouch.set(rel, change.mtimeMs);
+    }
+
+    const ordered = Array.from(newestTouch.entries())
+        .sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1))
+        .map((entry) => entry[0]);
+    const files = ordered.slice(0, cap);
+    return { files, overflow: ordered.length - files.length };
+}

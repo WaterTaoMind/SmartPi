@@ -13,9 +13,22 @@ import * as fs from 'fs';
 
 /**
  * Pi RPC Event types (subset relevant to our integration)
+ *
+ * The SDK ships no TS types for RPC frames; the fields below mirror the
+ * documented tool-execution payloads (pi-coding-agent docs/rpc.md
+ * §tool_execution_start and prime-agent docs/rpc.md — identical shape on
+ * both backends): { type, toolCallId, toolName, args }. `args` is the RAW
+ * tool argument object from the wire (e.g. { command: "ls -la" } for bash,
+ * Python source for prime's ipython) — passed through verbatim, any
+ * presentation processing lives in src/ui/toolPresentation.ts.
  */
 interface PiRPCEvent {
     type: string;
+    toolName?: string;
+    toolCallId?: string;
+    args?: unknown;
+    isError?: boolean;
+    result?: unknown;
     [key: string]: any;
 }
 
@@ -103,8 +116,8 @@ export class PiAgentService {
     private requestIdCounter: number = 0;
     private pendingResponses: Map<string, { resolve: (v: any) => void; reject: (e: Error) => void }> = new Map();
     private currentStreamCallback?: (chunk: string) => void;
-    private currentToolStartCallback?: (toolName: string) => void;
-    private currentToolEndCallback?: (toolName: string, isError: boolean, result?: string) => void;
+    private currentToolStartCallback?: (toolName: string, toolCallId: string, args: unknown) => void;
+    private currentToolEndCallback?: (toolName: string, isError: boolean, result?: string, toolCallId?: string) => void;
     private currentDialogCallback?: (request: ExtensionUIDialogRequest) => Promise<ExtensionUIDialogResponse>;
     private currentNotifyCallback?: (request: ExtensionUIDialogRequest) => void;
     private currentSettledCallback?: () => void;
@@ -1208,7 +1221,12 @@ export class PiAgentService {
                 logger.debug('🔧', `Pi tool start: ${event.toolName}`);
                 this.stallWatcher.arm(typeof event.toolName === 'string' ? event.toolName : 'tool');
                 if (this.currentToolStartCallback) {
-                    this.currentToolStartCallback(event.toolName);
+                    // Raw pass-through: args/toolCallId come straight off the
+                    // RPC payload (see PiRPCEvent); no presentation shaping here.
+                    this.currentToolStartCallback(
+                        typeof event.toolName === 'string' ? event.toolName : '',
+                        typeof event.toolCallId === 'string' ? event.toolCallId : '',
+                        event.args);
                 }
                 break;
 
@@ -1217,7 +1235,11 @@ export class PiAgentService {
                 this.stallWatcher.disarm();
                 if (this.currentToolEndCallback) {
                     const resultStr = event.result ? (typeof event.result === 'string' ? event.result : JSON.stringify(event.result)) : undefined;
-                    this.currentToolEndCallback(event.toolName, event.isError, resultStr);
+                    this.currentToolEndCallback(
+                        typeof event.toolName === 'string' ? event.toolName : '',
+                        Boolean(event.isError),
+                        resultStr,
+                        typeof event.toolCallId === 'string' ? event.toolCallId : undefined);
                 }
                 break;
 

@@ -721,11 +721,20 @@ export class ChatHistory {
         try {
             const toolEls = Array.from(textEl.querySelectorAll(':scope > .llm-tool-entry')) as HTMLElement[];
             for (const t of toolEls) t.detach();
+            // Same park-and-restore as finalizeRunCard: textEl.empty() must
+            // not eat the live output list mid-run.
+            const artifactEl = textEl.querySelector(':scope > .llm-run-artifacts') as HTMLElement | null;
+            if (artifactEl) artifactEl.detach();
             textEl.empty();
             for (const t of toolEls) textEl.appendChild(t);
             const bodyEl = textEl.createDiv({ cls: 'llm-stream-body' });
             messageEl.dataset.mdMode = '1';
             await this.renderMarkdownInto(bodyEl, raw);
+            // A vault event may have rebuilt the list during the await —
+            // restore the parked copy only if nothing newer took its place.
+            if (artifactEl && !textEl.querySelector(':scope > .llm-run-artifacts')) {
+                textEl.appendChild(artifactEl);
+            }
             this.lastProgressiveRender.set(messageEl, Date.now());
         } finally {
             delete messageEl.dataset.rendering;
@@ -1161,9 +1170,44 @@ export class ChatHistory {
     }
 
     /**
+     * Live output list for the run card (deliverable C): markdown files this
+     * run created/modified so far, one clickable line each (open via the
+     * caller's callback — LLMView reuses openNoteInWorkspace). The transient
+     * status line dies at finalization; this block is deliberately PRESERVED
+     * — finalizeRunCard re-attaches it under the final text as the closing
+     * evidence of what the run produced.
+     */
+    public updateRunArtifacts(messageEl: HTMLElement, files: string[], overflow: number, onOpen?: (path: string) => void): void {
+        const textEl = messageEl.querySelector('.llm-progress-text');
+        if (!textEl) return;
+        let box = textEl.querySelector(':scope > .llm-run-artifacts') as HTMLElement | null;
+        if (files.length === 0 && overflow <= 0) {
+            if (box) box.detach();
+            return;
+        }
+        if (!box) {
+            box = (textEl as HTMLElement).createDiv({ cls: 'llm-run-artifacts' });
+            box.createDiv({ cls: 'llm-run-artifacts-title', text: '📄 本轮产出' });
+        }
+        // Rebuild the rows each update (event-driven, ≤cap+1 lines). setText/
+        // createDiv text keeps paths out of any HTML interpretation.
+        box.querySelectorAll(':scope > .llm-run-artifact-file, :scope > .llm-run-artifacts-more')
+            .forEach((el) => el.detach());
+        for (const f of files) {
+            const row = box.createDiv({ cls: 'llm-run-artifact-file', text: f });
+            row.addEventListener('click', () => { if (onOpen) onOpen(f); });
+        }
+        if (overflow > 0) {
+            box.createDiv({ cls: 'llm-run-artifacts-more', text: `+${overflow}` });
+        }
+        this.throttledScrollToBottom();
+    }
+
+    /**
      * Finalize a streaming run card: render the final reply with the
      * markdown renderer while KEEPING the tool-trace lines collected during
      * the run (they render above the final text, matching live order).
+     * The run's artifact list survives too, re-attached under the prose.
      */
     public async finalizeRunCard(messageEl: HTMLElement, finalText: string): Promise<void> {
         const timer = this.progressiveTimers.get(messageEl);
@@ -1179,11 +1223,22 @@ export class ChatHistory {
         if (!textEl) return;
         const toolEls = Array.from(textEl.querySelectorAll('.llm-tool-entry')) as HTMLElement[];
         for (const t of toolEls) t.detach();
+        // renderMarkdownInto empties textEl; the live output list must
+        // survive finalization, so park it detached until the body is in.
+        const artifactEl = textEl.querySelector(':scope > .llm-run-artifacts') as HTMLElement | null;
+        if (artifactEl) artifactEl.detach();
         await this.renderMarkdownInto(textEl, finalText);
         // Tool trace belongs above the final prose (tools ran before it).
         const firstChild = textEl.firstChild;
         for (const t of toolEls) {
             textEl.insertBefore(t, firstChild);
+        }
+        // A late vault event could have rebuilt the list during the await —
+        // keep whichever copy is current, and PRESERVE it across finalization
+        // (the list is the closing evidence of what this run produced; only
+        // the transient status line is dropped).
+        if (artifactEl && !textEl.querySelector(':scope > .llm-run-artifacts')) {
+            textEl.appendChild(artifactEl);
         }
     }
 

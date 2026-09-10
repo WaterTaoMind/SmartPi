@@ -136,8 +136,15 @@ export interface LLMRequest {
      */
     streamingBehavior?: 'steer' | 'followUp';
     onStreamChunk?: (chunk: string) => void;
-    onToolStart?: (toolName: string) => void;
-    onToolEnd?: (toolName: string, isError: boolean, result?: string) => void;
+    /**
+     * Tool lifecycle, fed straight from the agent's RPC payload
+     * (tool_execution_start / tool_execution_end). `args` is the RAW tool
+     * argument object (shape varies by tool and backend — e.g. prime's
+     * ipython carries Python source); the UI layer is solely responsible
+     * for turning it into user-facing text (see toolPresentation.ts).
+     */
+    onToolStart?: (toolName: string, toolCallId: string, args: unknown) => void;
+    onToolEnd?: (toolName: string, isError: boolean, result?: string, toolCallId?: string) => void;
     onDialogRequest?: (request: ExtensionUIDialogRequest) => Promise<ExtensionUIDialogResponse>;
     /** Pi extension fire-and-forget notify (ctx.ui.notify) → surface as OS notification / Notice. */
     onNotify?: (request: ExtensionUIDialogRequest) => void;

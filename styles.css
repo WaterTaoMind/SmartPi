@@ -2263,6 +2263,45 @@ body {
 }
 
 /* ==========================================================================
+   Live run output list (deliverable C): grows while the run works, then
+   survives finalization as the closing evidence of what the run produced.
+   ========================================================================== */
+.llm-run-artifacts {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-left: 2px solid var(--interactive-accent);
+  border-radius: var(--llm-radius-sm);
+  background: var(--background-secondary);
+}
+
+.llm-run-artifacts-title {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+.llm-run-artifact-file {
+  font-size: var(--font-ui-smaller);
+  font-family: var(--font-monospace);
+  color: var(--text-normal);
+  padding: 1px 0;
+  cursor: pointer;
+  overflow-wrap: break-word;
+}
+
+.llm-run-artifact-file:hover {
+  color: var(--link-color);
+  text-decoration: underline;
+}
+
+.llm-run-artifacts-more {
+  font-size: var(--font-ui-smaller);
+  color: var(--text-faint);
+  padding: 1px 0;
+}
+
+/* ==========================================================================
    Extension UI bridge: widgets (ctx.ui.setWidget) + status (ctx.ui.setStatus)
    ========================================================================== */
 
