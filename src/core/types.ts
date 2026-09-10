@@ -23,6 +23,13 @@ export interface ConversationMeta {
     /** Custom title; overrides the auto-derived first-user-message title. */
     title?: string;
     pinned?: boolean;
+    /**
+     * Markdown files this conversation produced (vault-relative paths, oldest
+     * write first, capped). Captured from vault events at run end — the live
+     * list is transient, so this store copy is all a replayed conversation has.
+     * Same contract as title/pinned: regenerable UI metadata, never gates access.
+     */
+    artifacts?: string[];
 }
 
 /**

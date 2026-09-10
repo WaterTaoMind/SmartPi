@@ -1,5 +1,6 @@
 import type { LLMPlugin } from '../core/LLMPlugin';
 import { AgentBackend, ConversationMeta } from '../core/types';
+import { mergeArtifactLists } from '../ui/runArtifacts';
 
 /**
  * SessionStore — conversation UI metadata (custom titles, pins, last-active
@@ -32,7 +33,29 @@ export class SessionStore {
             meta.title = cleaned;
         } else {
             delete meta.title;
-            if (!meta.pinned) delete data.meta[sessionId];
+            if (!meta.pinned && !meta.artifacts) delete data.meta[sessionId];
+        }
+        await this.persist();
+    }
+
+    /**
+     * Record the markdown files a run produced (vault-relative paths). Union
+     * with what is already stored; overflow keeps the most recent (cap lives
+     * inside mergeArtifactLists). Mirrors setTitle's empty-entry discipline:
+     * an empty result never creates — and never leaves behind — a bare meta.
+     */
+    async addSessionArtifacts(sessionId: string, paths: string[]): Promise<void> {
+        const data = this.data();
+        const merged = mergeArtifactLists(data.meta[sessionId]?.artifacts ?? [], paths);
+        if (merged.length > 0) {
+            const meta = data.meta[sessionId] || (data.meta[sessionId] = {});
+            meta.artifacts = merged;
+        } else {
+            const meta = data.meta[sessionId];
+            if (meta) {
+                delete meta.artifacts;
+                if (!meta.pinned && !meta.title) delete data.meta[sessionId];
+            }
         }
         await this.persist();
     }
@@ -42,7 +65,7 @@ export class SessionStore {
         const meta = data.meta[sessionId] || (data.meta[sessionId] = {});
         meta.pinned = !meta.pinned;
         const pinned = !!meta.pinned;
-        if (!meta.pinned && !meta.title) delete data.meta[sessionId];
+        if (!meta.pinned && !meta.title && !meta.artifacts) delete data.meta[sessionId];
         await this.persist();
         return pinned;
     }

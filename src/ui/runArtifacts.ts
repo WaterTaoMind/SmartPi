@@ -133,3 +133,38 @@ export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
     const files = ordered.slice(0, cap);
     return { files, overflow: ordered.length - files.length };
 }
+
+/** Cap for the per-conversation artifact list persisted by SessionStore. */
+export const ARTIFACT_STORE_CAP = 50;
+
+/**
+ * Union two vault-relative artifact lists for persistence: `existing` entries
+ * keep their order and positions, new `incoming` paths append behind them
+ * (old-then-new = production order), each path appears exactly once. On
+ * overflow the most recently appended entries survive. Never throws:
+ * non-strings and un-normalizable paths are skipped, missing arrays are
+ * treated as empty (same discipline as filterRunArtifacts).
+ */
+export function mergeArtifactLists(
+    existing: string[],
+    incoming: string[],
+    cap: number = ARTIFACT_STORE_CAP,
+): string[] {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const absorb = (list: unknown): void => {
+        if (!Array.isArray(list)) return;
+        for (const raw of list) {
+            if (typeof raw !== 'string') continue;
+            const rel = normalizeVaultPath(raw);
+            if (rel !== null && !seen.has(rel)) {
+                seen.add(rel);
+                out.push(rel);
+            }
+        }
+    };
+    absorb(existing);
+    absorb(incoming);
+    const limit = Number.isFinite(cap) && cap >= 0 ? cap : ARTIFACT_STORE_CAP;
+    return out.length > limit ? out.slice(out.length - limit) : out;
+}

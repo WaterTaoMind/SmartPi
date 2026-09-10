@@ -1180,19 +1180,51 @@ export class ChatHistory {
     public updateRunArtifacts(messageEl: HTMLElement, files: string[], overflow: number, onOpen?: (path: string) => void): void {
         const textEl = messageEl.querySelector('.llm-progress-text');
         if (!textEl) return;
-        let box = textEl.querySelector(':scope > .llm-run-artifacts') as HTMLElement | null;
+        const box = textEl.querySelector(':scope > .llm-run-artifacts');
         if (files.length === 0 && overflow <= 0) {
             if (box) box.detach();
             return;
         }
+        this.renderArtifactBox(textEl as HTMLElement, files, overflow, '📄 本轮产出', onOpen);
+        this.throttledScrollToBottom();
+    }
+
+    /**
+     * Replayed-conversation output list: the paths SessionStore persisted at
+     * run end, pinned to the TOP of `container` (before the jsonl replay
+     * paints under it). Same rows as the live card via renderArtifactBox —
+     * the label differs (本会话 vs 本轮). Empty list renders NOTHING: an
+     * orphan title on every pre-feature conversation is worse than silence.
+     */
+    public showSessionArtifacts(container: HTMLElement, files: string[], onOpen?: (path: string) => void): void {
+        if (files.length === 0) return;
+        const box = this.renderArtifactBox(container, files, 0, '📄 本会话产出', onOpen);
+        container.insertBefore(box, container.firstChild);
+    }
+
+    /**
+     * THE single artifact-box builder: find-or-create `.llm-run-artifacts`
+     * under `parent` with `title`, then rebuild the clickable file rows plus
+     * a "+N" overflow line. updateRunArtifacts (live run card) and
+     * showSessionArtifacts (replay header) share this implementation — row
+     * markup exists exactly once in this file.
+     */
+    private renderArtifactBox(
+        parent: HTMLElement,
+        files: string[],
+        overflow: number,
+        title: string,
+        onOpen?: (path: string) => void,
+    ): HTMLElement {
+        let box = parent.querySelector(':scope > .llm-run-artifacts') as HTMLElement | null;
         if (!box) {
-            box = (textEl as HTMLElement).createDiv({ cls: 'llm-run-artifacts' });
-            box.createDiv({ cls: 'llm-run-artifacts-title', text: '📄 本轮产出' });
+            box = parent.createDiv({ cls: 'llm-run-artifacts' });
+            box.createDiv({ cls: 'llm-run-artifacts-title', text: title });
         }
-        // Rebuild the rows each update (event-driven, ≤cap+1 lines). setText/
+        // Rebuild rows on every call: keep the title (first child), detach
+        // everything painted after it (event-driven, ≤cap+1 lines). setText/
         // createDiv text keeps paths out of any HTML interpretation.
-        box.querySelectorAll(':scope > .llm-run-artifact-file, :scope > .llm-run-artifacts-more')
-            .forEach((el) => el.detach());
+        for (const el of Array.from(box.children).slice(1)) el.detach();
         for (const f of files) {
             const row = box.createDiv({ cls: 'llm-run-artifact-file', text: f });
             row.addEventListener('click', () => { if (onOpen) onOpen(f); });
@@ -1200,7 +1232,7 @@ export class ChatHistory {
         if (overflow > 0) {
             box.createDiv({ cls: 'llm-run-artifacts-more', text: `+${overflow}` });
         }
-        this.throttledScrollToBottom();
+        return box;
     }
 
     /**

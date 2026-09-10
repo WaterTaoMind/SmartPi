@@ -33,7 +33,8 @@ await build({
     outfile: bundlePath,
     logLevel: 'silent',
 });
-const { filterRunArtifacts, DEFAULT_ARTIFACT_ROOTS, DEFAULT_ARTIFACT_EXCLUSIONS } =
+const { filterRunArtifacts, mergeArtifactLists, ARTIFACT_STORE_CAP,
+    DEFAULT_ARTIFACT_ROOTS, DEFAULT_ARTIFACT_EXCLUSIONS } =
     createRequire(bundlePath)(bundlePath);
 
 let passed = 0;
@@ -143,6 +144,49 @@ check('defaults-shape',
     DEFAULT_ARTIFACT_ROOTS.length === 2 && DEFAULT_ARTIFACT_ROOTS[0].dir === 'AgentOutputs'
         && DEFAULT_ARTIFACT_ROOTS[0].recursive === true
         && DEFAULT_ARTIFACT_ROOTS[1].dir === '' && DEFAULT_ARTIFACT_ROOTS[1].recursive === false);
+
+// ---------------------------------------------------------------------------
+// mergeArtifactLists — the SessionStore union (task card 历史会话保留产出清单)
+// ---------------------------------------------------------------------------
+
+// ⑪ union dedupe: a path present in both lists appears exactly once
+check('merge-union-dedupe', eq(
+    mergeArtifactLists(['AgentOutputs/a.md', 'plan.md'], ['plan.md', 'AgentOutputs/b.md']),
+    ['AgentOutputs/a.md', 'plan.md', 'AgentOutputs/b.md']));
+
+// ⑫ two runs with disjoint paths: stable order, old list first
+check('merge-order-old-first', eq(
+    mergeArtifactLists(['run1.md'], ['run2.md', 'run3.md']),
+    ['run1.md', 'run2.md', 'run3.md']));
+
+// ⑬ overflow trims from the FRONT: the most recently appended survive
+{
+    const existing = Array.from({ length: 40 }, (_, i) => `AgentOutputs/e${String(i).padStart(2, '0')}.md`);
+    const incoming = Array.from({ length: 20 }, (_, i) => `AgentOutputs/n${String(i).padStart(2, '0')}.md`);
+    const m = mergeArtifactLists(existing, incoming);
+    check('merge-cap-keeps-recent',
+        ARTIFACT_STORE_CAP === 50 && m.length === 50
+            && m[0] === 'AgentOutputs/e10.md' && m[m.length - 1] === 'AgentOutputs/n19.md',
+        [m.length, m[0], m[m.length - 1]]);
+}
+
+// ⑭ empty inputs → empty result, never throws (incl. garbage / non-arrays)
+check('merge-empty', eq(mergeArtifactLists([], []), []));
+check('merge-garbage-safe', (() => {
+    try {
+        return eq(mergeArtifactLists([null, 42, '   ', '../escape.md', 'ok.md'], undefined), ['ok.md'])
+            && eq(mergeArtifactLists([''], ['']), []);
+    } catch { return false; }
+})());
+
+// ⑮ duplicates WITHIN a single input collapse to one entry
+check('merge-intra-dedupe', eq(
+    mergeArtifactLists(['a.md', 'a.md', 'b.md'], ['b.md', 'b.md', 'a.md']),
+    ['a.md', 'b.md']));
+
+// extra: custom cap honored, keeps the tail
+check('merge-custom-cap', eq(
+    mergeArtifactLists(['a.md', 'b.md'], ['c.md'], 2), ['b.md', 'c.md']));
 
 console.log(results.join('\n'));
 console.log(`cases=${passed + failed} passed=${passed} failed=${failed}`);

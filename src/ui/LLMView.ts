@@ -1,7 +1,7 @@
 import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App, TFile, TAbstractFile } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
 import { toolLabel } from './toolPresentation';
-import { ArtifactChange, filterRunArtifacts } from './runArtifacts';
+import { ArtifactChange, ARTIFACT_STORE_CAP, filterRunArtifacts } from './runArtifacts';
 import { AgentBackend, LLMRequest, RequestState, QueueState, StallWarningInfo, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
@@ -123,6 +123,11 @@ export class LLMView extends ItemView {
         const cfg = this.plugin.settings.piModeConfig;
         const file = this.llmService.getActiveSessionFile()
             ?? SessionIndex.latestFile(cfg, this.vaultPath());
+        // Reopening the app must not amnesiate the output list either: mount
+        // the persisted one on top before the replay paints below it.
+        this.chatHistory.showSessionArtifacts(this.chatHistory.container,
+            this.existingSessionArtifacts(this.activeSessionIdForHighlight()),
+            (p) => this.openNoteInWorkspace(p));
         this.replaySessionFile(file);
     }
 
@@ -375,6 +380,16 @@ private activeSessionIdForHighlight(): string | null {
         ?? this.plugin.sessionStore.getLastActive(this.backend());
 }
 
+/**
+ * Persisted artifact paths for a conversation, minus the ones no longer in
+ * the vault — a deleted output simply drops its row (never a dead link).
+ */
+private existingSessionArtifacts(sessionId: string | null): string[] {
+    if (!sessionId) return [];
+    return (this.plugin.sessionStore.getMeta(sessionId).artifacts ?? [])
+        .filter((p) => this.app.vault.getAbstractFileByPath(p) !== null);
+}
+
 /** Command entry: Obsidian quick-switcher grammar over conversation titles. */
 public openConversationPicker(): void {
     const entries = this.buildConversationEntries();
@@ -503,6 +518,13 @@ private async openConversation(entry: SessionEntry): Promise<void> {
         await this.plugin.sessionStore.setLastActive(this.backend(), entry.sessionId);
         this.invalidateRun();
         this.chatHistory.clear();
+        // 「本会话产出」mounts on top BEFORE the replay so it precedes the
+        // restored messages. The id is the same canonical jsonl id the
+        // capture side writes with (SessionEntry.sessionId ≡
+        // activeSessionIdForHighlight — the list highlight compares them).
+        this.chatHistory.showSessionArtifacts(this.chatHistory.container,
+            this.existingSessionArtifacts(entry.sessionId),
+            (p) => this.openNoteInWorkspace(p));
         this.replaySessionFile(entry.file);
         this.conversationPanel.hide();
         new Notice(`已切换对话：${entry.title}`);
@@ -632,7 +654,7 @@ private deleteConversation(entry: SessionEntry): void {
         let streamingEl: HTMLElement | null = null;
         // Deliverable C: vault listeners for the live output list, torn down
         // in `finally` so collection never outlives the run (增量、非轮询).
-        let stopArtifactCollector: (() => void) | null = null;
+        let stopArtifactCollector: { dispose: () => void; finalFiles: () => string[] } | null = null;
         // Own this run: late callbacks from a superseded run (clear/switch/new
         // session raced a stream event) compare against activeRunId and drop.
         const runId = ++this.runSeq;
@@ -806,8 +828,19 @@ private deleteConversation(entry: SessionEntry): void {
             // the artifact block already painted on the card stays there
             // (finalizeRunCard preserves it — closing evidence).
             if (stopArtifactCollector) {
-                stopArtifactCollector();
+                const artifacts = stopArtifactCollector.finalFiles();
+                stopArtifactCollector.dispose();
                 stopArtifactCollector = null;
+                // Persist for replay. This `finally` is the ONLY teardown of
+                // the collector and every exit lands here — success, failure
+                // and AbortError cancellation alike — so no extra hook is
+                // needed for the cancel path. The id is
+                // activeSessionIdForHighlight(): the live agent's canonical
+                // session id (fallback: persisted last-active).
+                const sessionId = this.activeSessionIdForHighlight();
+                if (sessionId) {
+                    void this.plugin.sessionStore.addSessionArtifacts(sessionId, artifacts);
+                }
             }
             this.stopConnectingPoll();
             this.currentAbortController = undefined;
@@ -827,10 +860,14 @@ private deleteConversation(entry: SessionEntry): void {
      * attached only for the run's lifetime — no polling loops, no vault
      * scans. Every .md touch becomes an {path, mtimeMs} sample;
      * filterRunArtifacts (pure, tested offline) decides what counts as
-     * this run's output. Returns a dispose fn; startNewRun calls it in
-     * `finally`, so a cancelled/superseded run stops collecting instantly.
+     * this run's output. Returns { dispose, finalFiles }; startNewRun calls
+     * both in `finally`, so a cancelled/superseded run stops collecting
+     * instantly AND its final list still reaches SessionStore.
      */
-    private startRunArtifactCollector(streamingEl: HTMLElement, isCurrent: () => boolean): () => void {
+    private startRunArtifactCollector(
+        streamingEl: HTMLElement,
+        isCurrent: () => boolean,
+    ): { dispose: () => void; finalFiles: () => string[] } {
         const runStartMs = Date.now();
         const changes: ArtifactChange[] = [];
         const handler = (file: TAbstractFile): void => {
@@ -848,8 +885,14 @@ private deleteConversation(entry: SessionEntry): void {
             this.app.vault.on('create', handler),
             this.app.vault.on('modify', handler),
         ];
-        return () => {
-            for (const ref of refs) this.app.vault.offref(ref);
+        return {
+            dispose: () => {
+                for (const ref of refs) this.app.vault.offref(ref);
+            },
+            // Same filterRunArtifacts rules as the live card — only the cap
+            // widens to the store's (the card's display cap stays a display
+            // detail), so what gets persisted is exactly what the rules allow.
+            finalFiles: () => filterRunArtifacts({ changes, runStartMs, cap: ARTIFACT_STORE_CAP }).files,
         };
     }
 
