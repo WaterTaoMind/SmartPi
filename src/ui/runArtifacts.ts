@@ -22,6 +22,13 @@
 export interface ArtifactChange {
     path: string;
     mtimeMs: number;
+    /**
+     * True when the vault event was a CREATE. Omitted/false means the file
+     * already existed and was only modified. Callers that can only observe
+     * mtime may leave it undefined; `createdOnly` roots then reject the
+     * change, which is the safe default.
+     */
+    created?: boolean;
 }
 
 /**
@@ -31,6 +38,16 @@ export interface ArtifactChange {
 export interface ArtifactRoot {
     dir: string;
     recursive: boolean;
+    /**
+     * Shared-directory mode: only files the run CREATED count. Set this on
+     * roots the rest of the vault also writes to — without it, any file some
+     * other process happens to touch inside the run window gets attributed to
+     * the run (2026-09-10: `To-read.md`, appended to by the launchd queue
+     * monitor, showed up as "本轮产出" for a chat-only run; the same run also
+     * surfaced an unrelated note Obsidian had re-saved). Run-scoped roots like
+     * AgentOutputs/ keep the looser "created OR modified" rule.
+     */
+    createdOnly?: boolean;
 }
 
 export interface RunArtifactInput {
@@ -48,10 +65,13 @@ export interface RunArtifactResult {
     overflow: number;
 }
 
-/** Default roots per card: AgentOutputs/ recursive + vault root *.md non-recursive. */
+/** Default roots: AgentOutputs/ recursive (run-scoped) + vault root *.md non-recursive (shared). */
 export const DEFAULT_ARTIFACT_ROOTS: ArtifactRoot[] = [
     { dir: 'AgentOutputs', recursive: true },
-    { dir: '', recursive: false },
+    // The vault root is shared with everything else (queue files rewritten by
+    // launchd monitors, notes re-saved by Obsidian plugins), so it may only
+    // contribute files the run itself created.
+    { dir: '', recursive: false, createdOnly: true },
 ];
 
 /** Default excluded directories (any path segment), mirrors the bounded-scan precedent. */
@@ -122,7 +142,10 @@ export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
         const segments = rel.split('/');
         // The file itself is the last segment; exclusions are DIRECTORY names.
         if (segments.slice(0, -1).some((segment) => exclusions.has(segment))) continue;
-        if (!roots.some((root) => root && isInsideRoot(segments, root))) continue;
+        // A `createdOnly` root (the shared vault root) rejects mere
+        // modifications: something else in the vault touched that file.
+        if (!roots.some((root) => root && isInsideRoot(segments, root)
+            && (!root.createdOnly || change.created === true))) continue;
         const seen = newestTouch.get(rel);
         if (seen === undefined || change.mtimeMs > seen) newestTouch.set(rel, change.mtimeMs);
     }

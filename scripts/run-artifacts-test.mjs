@@ -102,7 +102,7 @@ check('dedupe-path', eq(
 // ⑦ mtime ascending order (write order = display order, deep nested included)
 check('mtime-ascending', eq(
     run([{ path: 'AgentOutputs/2026-09-10-run/deep/third.md', mtimeMs: at(30) },
-         { path: 'plan.md', mtimeMs: at(10) },
+         { path: 'plan.md', mtimeMs: at(10), created: true },
          { path: 'AgentOutputs/second.md', mtimeMs: at(20) }]).files,
     ['plan.md', 'AgentOutputs/second.md', 'AgentOutputs/2026-09-10-run/deep/third.md']));
 
@@ -120,9 +120,24 @@ check('missing-runStartMs-safe', eq(
 
 // ⑨ vault root is NON-recursive: a same-named file in a subdir never qualifies
 check('root-nonrecursive', eq(
-    run([{ path: 'plan.md', mtimeMs: at(1) },
-         { path: 'notes/plan.md', mtimeMs: at(2) }]).files,
+    run([{ path: 'plan.md', mtimeMs: at(1), created: true },
+         { path: 'notes/plan.md', mtimeMs: at(2), created: true }]).files,
     ['plan.md']));
+
+// ⑨b shared-root rule (2026-09-10 fix): the vault root is shared with queue
+// monitors and Obsidian re-saves, so there only files the run CREATED count.
+check('root-created-accepted', eq(
+    run([{ path: '2026-09-10-dated-note.md', mtimeMs: at(1), created: true }]).files,
+    ['2026-09-10-dated-note.md']));
+check('root-modified-rejected', eq(
+    run([{ path: 'To-read.md', mtimeMs: at(1), created: false }]).files, []));
+check('root-created-undefined-rejected', eq(
+    run([{ path: 'To-read.md', mtimeMs: at(1) }]).files, []));
+// run-scoped roots keep the looser rule: re-writing an AgentOutputs file the
+// run itself created earlier is still this run's work
+check('run-scoped-modified-accepted', eq(
+    run([{ path: 'AgentOutputs/run/a.md', mtimeMs: at(1), created: false }]).files,
+    ['AgentOutputs/run/a.md']));
 
 // ⑩ paths arrive normalized as vault-relative regardless of messy input
 check('path-normalized', eq(
@@ -143,7 +158,9 @@ check('custom-roots', eq(
 check('defaults-shape',
     DEFAULT_ARTIFACT_ROOTS.length === 2 && DEFAULT_ARTIFACT_ROOTS[0].dir === 'AgentOutputs'
         && DEFAULT_ARTIFACT_ROOTS[0].recursive === true
-        && DEFAULT_ARTIFACT_ROOTS[1].dir === '' && DEFAULT_ARTIFACT_ROOTS[1].recursive === false);
+        && DEFAULT_ARTIFACT_ROOTS[1].dir === '' && DEFAULT_ARTIFACT_ROOTS[1].recursive === false
+        // the shared vault root must stay created-only (2026-09-10 fix)
+        && DEFAULT_ARTIFACT_ROOTS[1].createdOnly === true);
 
 // ---------------------------------------------------------------------------
 // mergeArtifactLists — the SessionStore union (task card 历史会话保留产出清单)

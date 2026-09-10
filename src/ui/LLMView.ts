@@ -870,11 +870,14 @@ private deleteConversation(entry: SessionEntry): void {
     ): { dispose: () => void; finalFiles: () => string[] } {
         const runStartMs = Date.now();
         const changes: ArtifactChange[] = [];
-        const handler = (file: TAbstractFile): void => {
+        // `created` must survive into the change record: shared roots (the
+        // vault root) only accept files this run created, so a create and a
+        // modify are NOT interchangeable there.
+        const handler = (file: TAbstractFile, created: boolean): void => {
             // Folder events fire too; only markdown files can be artifacts.
             if (!(file instanceof TFile)) return;
             if (!file.path.toLowerCase().endsWith('.md')) return;
-            changes.push({ path: file.path, mtimeMs: file.stat.mtime }); // Obsidian reports mtime in ms
+            changes.push({ path: file.path, mtimeMs: file.stat.mtime, created }); // Obsidian reports mtime in ms
             if (!isCurrent()) return;
             const { files, overflow } = filterRunArtifacts({ changes, runStartMs });
             // Reuse the existing opener — no bespoke workspace logic here.
@@ -882,8 +885,8 @@ private deleteConversation(entry: SessionEntry): void {
                 (p) => this.openNoteInWorkspace(p));
         };
         const refs = [
-            this.app.vault.on('create', handler),
-            this.app.vault.on('modify', handler),
+            this.app.vault.on('create', (f: TAbstractFile) => handler(f, true)),
+            this.app.vault.on('modify', (f: TAbstractFile) => handler(f, false)),
         ];
         return {
             dispose: () => {
