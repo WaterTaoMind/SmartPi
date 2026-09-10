@@ -877,7 +877,23 @@ private deleteConversation(entry: SessionEntry): void {
             // Folder events fire too; only markdown files can be artifacts.
             if (!(file instanceof TFile)) return;
             if (!file.path.toLowerCase().endsWith('.md')) return;
-            changes.push({ path: file.path, mtimeMs: file.stat.mtime, created }); // Obsidian reports mtime in ms
+            // Only CREATEs need the pipeline-provenance probe (the shared vault
+            // root accepts creates only), so the head read stays off the hot
+            // path: modify events are far more frequent. Desktop-only plugin,
+            // so a synchronous head read is fine.
+            let pipelineOwned = false;
+            if (created) {
+                try {
+                    const fsPath = (this.app.vault.adapter as any).getFullPath?.(file.path);
+                    if (fsPath) {
+                        const head = require('fs').readFileSync(fsPath, 'utf8').slice(0, 1024);
+                        pipelineOwned = /^conversation_id:/m.test(head);
+                    }
+                } catch {
+                    pipelineOwned = false; // unreadable/racy file: treat as ours
+                }
+            }
+            changes.push({ path: file.path, mtimeMs: file.stat.mtime, created, pipelineOwned }); // Obsidian reports mtime in ms
             if (!isCurrent()) return;
             const { files, overflow } = filterRunArtifacts({ changes, runStartMs });
             // Reuse the existing opener — no bespoke workspace logic here.

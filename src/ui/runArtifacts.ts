@@ -29,6 +29,17 @@ export interface ArtifactChange {
      * change, which is the safe default.
      */
     created?: boolean;
+    /**
+     * True when the file carries the BATCH pipeline's provenance marker
+     * (`conversation_id` in frontmatter — the field the ~/Work/llm generators
+     * stamp; 30 of 32 sampled root-level pipeline notes had it, while
+     * agent-authored notes did not). The To-read monitor writes into the same
+     * shared directories while a chat run is live, so a freshly created file
+     * there is not automatically this run's output (2026-09-10: a YouTube
+     * clip note surfaced as "本轮产出"). Callers that cannot read frontmatter
+     * leave it undefined, which keeps run-scoped roots unaffected.
+     */
+    pipelineOwned?: boolean;
 }
 
 /**
@@ -142,10 +153,13 @@ export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
         const segments = rel.split('/');
         // The file itself is the last segment; exclusions are DIRECTORY names.
         if (segments.slice(0, -1).some((segment) => exclusions.has(segment))) continue;
-        // A `createdOnly` root (the shared vault root) rejects mere
-        // modifications: something else in the vault touched that file.
+        // A `createdOnly` root (the shared vault root) accepts only files
+        // this run created AND that the batch pipeline did not generate: that
+        // directory is written by the To-read monitor and by Obsidian plugins
+        // while a chat run is live.
         if (!roots.some((root) => root && isInsideRoot(segments, root)
-            && (!root.createdOnly || change.created === true))) continue;
+            && (!root.createdOnly
+                || (change.created === true && change.pipelineOwned !== true)))) continue;
         const seen = newestTouch.get(rel);
         if (seen === undefined || change.mtimeMs > seen) newestTouch.set(rel, change.mtimeMs);
     }

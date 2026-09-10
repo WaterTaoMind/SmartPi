@@ -133,6 +133,18 @@ check('root-modified-rejected', eq(
     run([{ path: 'To-read.md', mtimeMs: at(1), created: false }]).files, []));
 check('root-created-undefined-rejected', eq(
     run([{ path: 'To-read.md', mtimeMs: at(1) }]).files, []));
+// ⑨c batch-pipeline provenance: a file the To-read monitor created while the
+// run was live is NOT this run's output (2026-09-10 second report)
+check('root-pipeline-owned-rejected', eq(
+    run([{ path: 'Example-Topic.md', mtimeMs: at(1), created: true, pipelineOwned: true }]).files, []));
+check('root-agent-created-accepted', eq(
+    run([{ path: '2026-09-09-example.md', mtimeMs: at(1), created: true, pipelineOwned: false }]).files,
+    ['2026-09-09-example.md']));
+// run-scoped roots ignore the pipeline marker: AgentOutputs/ is agent-only,
+// and the marker must not silently drop real output there
+check('run-scoped-pipeline-marker-ignored', eq(
+    run([{ path: 'AgentOutputs/run/a.md', mtimeMs: at(1), created: true, pipelineOwned: true }]).files,
+    ['AgentOutputs/run/a.md']));
 // run-scoped roots keep the looser rule: re-writing an AgentOutputs file the
 // run itself created earlier is still this run's work
 check('run-scoped-modified-accepted', eq(
