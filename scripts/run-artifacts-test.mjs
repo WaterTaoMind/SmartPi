@@ -33,7 +33,7 @@ await build({
     outfile: bundlePath,
     logLevel: 'silent',
 });
-const { filterRunArtifacts, mergeArtifactLists, ARTIFACT_STORE_CAP,
+const { filterRunArtifacts, mergeArtifactLists, extractTouchedPaths, ARTIFACT_STORE_CAP,
     DEFAULT_ARTIFACT_ROOTS, DEFAULT_ARTIFACT_EXCLUSIONS } =
     createRequire(bundlePath)(bundlePath);
 
@@ -216,6 +216,50 @@ check('merge-intra-dedupe', eq(
 // extra: custom cap honored, keeps the tail
 check('merge-custom-cap', eq(
     mergeArtifactLists(['a.md', 'b.md'], ['c.md'], 2), ['b.md', 'c.md']));
+
+// ⑬ extractTouchedPaths — the ownership signal behind concurrent-panel
+// attribution (2026-09-11).
+const VAULT = '/Users/demo/example-vault';
+check('extract-write-path-field', eq(
+    extractTouchedPaths('write', { file_path: 'AgentOutputs/x/a.md' }),
+    ['AgentOutputs/x/a.md']));
+check('extract-ipython-source-literal', eq(
+    extractTouchedPaths('ipython', { code: "from pathlib import Path\np = Path('AgentOutputs/2026-09-11-x/a.md')\np.write_text('ok')" }),
+    ['AgentOutputs/2026-09-11-x/a.md']));
+check('extract-bash-command', eq(
+    extractTouchedPaths('bash', { command: "node md2svg.sh --out 'notes/b.md' /tmp/scratch.md" }),
+    ['notes/b.md']));
+check('extract-absolute-vault-path-becomes-relative', eq(
+    extractTouchedPaths('ipython', { code: `bash('${VAULT}/AgentOutputs/x/c.md')` }, VAULT),
+    ['AgentOutputs/x/c.md']));
+check('extract-drops-paths-outside-vault', eq(
+    extractTouchedPaths('ipython', { code: `open('${VAULT}/../other/d.md')` }, VAULT), []));
+check('extract-drops-non-markdown', eq(
+    extractTouchedPaths('bash', { command: 'cp a.png b.svg c.txt' }), []));
+check('extract-garbage-safe', eq(
+    [extractTouchedPaths('ipython', null), extractTouchedPaths('bash', 'raw string with x/y.md'),
+     extractTouchedPaths('write', { nested: { path: 'i/j.md' } })],
+    [[], ['x/y.md'], ['i/j.md']]));
+
+// ⑭ cross-talk fence — a sibling panel's claimed paths are dropped, everything
+// else keeps the window rule (no artifact is lost just because nobody named it).
+check('exclude-drops-sibling-claim', eq(
+    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1) },
+         { path: 'AgentOutputs/theirs.md', mtimeMs: at(2) }],
+        { excludePaths: ['AgentOutputs/theirs.md'] }).files,
+    ['AgentOutputs/mine.md']));
+check('exclude-normalizes-input', eq(
+    run([{ path: 'AgentOutputs/theirs.md', mtimeMs: at(1) }],
+        { excludePaths: ['./AgentOutputs/theirs.md'] }).files, []));
+check('exclude-absent-keeps-window-rule', eq(
+    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1) },
+         { path: 'AgentOutputs/other.md', mtimeMs: at(2) }]).files,
+    ['AgentOutputs/mine.md', 'AgentOutputs/other.md']));
+check('exclude-empty-list-is-ignored', eq(
+    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1) }], { excludePaths: [] }).files,
+    ['AgentOutputs/mine.md']));
+check('exclude-outside-roots-is-harmless', eq(
+    run([{ path: 'wiki/x.md', mtimeMs: at(1) }], { excludePaths: ['wiki/x.md'] }).files, []));
 
 console.log(results.join('\n'));
 console.log(`cases=${passed + failed} passed=${passed} failed=${failed}`);

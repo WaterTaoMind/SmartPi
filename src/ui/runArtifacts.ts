@@ -43,6 +43,65 @@ export interface ArtifactChange {
 }
 
 /**
+ * Path-like tokens inside arbitrary tool text, limited to markdown (the only
+ * artifact kind the collector keeps). Deliberately permissive about the head
+ * (relative, absolute, quoted) — normalization decides what survives.
+ */
+const TOUCHED_MD_RE = /[A-Za-z0-9_@./~\-]*[\w\-]+\.md\b/g;
+
+/** Bounded scan: tool text can be a whole script; we only need the paths. */
+const MAX_TOOL_TEXT = 40000;
+
+/**
+ * Paths this tool call mentions — the ownership signal that keeps concurrent
+ * runs from claiming each other's files (2026-09-11).
+ *
+ * Why it is needed: the live collector subscribes to GLOBAL vault events and
+ * used to attribute by time window + roots, which is sound only while one run
+ * is live. With two panels running, both windows cover both writers, so
+ * `example-performance-note.md` (panel B's output) showed up in panel A's
+ * card AND in A's persisted conversation record.
+ *
+ * What it reads (real arg shapes, probed 2026-09-11):
+ * - `write`/`edit`: path / file_path / … (PATH_FIELDS in toolPresentation)
+ * - `bash`: `{ command }` — the command line usually names its output
+ * - `ipython` (prime writes through it): `{ code }` — a Python source string
+ *   whose literals carry the path, e.g. `Path('AgentOutputs/x/a.md')`
+ * Rather than model each schema, scan every string value in the record: the
+ * per-tool schemas are the agent's business, and a false positive is harmless
+ * (it can only *add* a path that a vault event also had to fire for).
+ */
+export function extractTouchedPaths(toolName: string, args: unknown, vaultRoot?: string): string[] {
+    const found = new Set<string>();
+    const texts: string[] = [];
+    const absorb = (record: unknown): void => {
+        if (record === null || typeof record !== 'object') return;
+        for (const value of Object.values(record as Record<string, unknown>)) {
+            if (typeof value === 'string') texts.push(value.slice(0, MAX_TOOL_TEXT));
+            else if (value !== null && typeof value === 'object' && !Array.isArray(value)) absorb(value);
+        }
+    };
+    if (typeof args === 'string') texts.push(args.slice(0, MAX_TOOL_TEXT));
+    else absorb(args);
+    if (texts.length === 0) return [];
+
+    const root = (vaultRoot ?? '').replace(/\/+$/, '');
+    for (const text of texts) {
+        for (const raw of text.match(TOUCHED_MD_RE) ?? []) {
+            let p = raw.replace(/^[\s'"`(\[]+/, '');
+            if (p.startsWith('~')) continue;              // outside the vault
+            if (p.startsWith('/')) {
+                if (!root || !p.startsWith(root + '/')) continue; // /tmp, other repos
+                p = p.slice(root.length + 1);
+            }
+            const rel = normalizeVaultPath(p);
+            if (rel) found.add(rel);
+        }
+    }
+    return [...found];
+}
+
+/**
  * A watched root. `dir` is vault-relative ('' = the vault root itself).
  * Non-recursive roots match only files directly inside them.
  */
@@ -67,6 +126,18 @@ export interface RunArtifactInput {
     roots?: ArtifactRoot[];
     exclusions?: string[];
     cap?: number;
+    /**
+     * Paths claimed by ANOTHER panel's run (extractTouchedPaths over their tool
+     * args) — files this run must not claim. The cross-talk fence: vault events
+     * are global, so with two panels running, my window also contains the other
+     * panel's writes (2026-09-11: `example-performance-note.md` showed up in
+     * the wrong conversation AND in its persisted record).
+     *
+     * Exclusion beats a "require ownership" gate: it is deterministic (no
+     * dependence on which run finishes first) and it never drops a file no
+     * run named — those keep the window-based rule.
+     */
+    excludePaths?: string[];
 }
 
 export interface RunArtifactResult {
@@ -141,6 +212,9 @@ export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
     const roots = Array.isArray(input.roots) && input.roots.length > 0 ? input.roots : DEFAULT_ARTIFACT_ROOTS;
     const exclusions = new Set(Array.isArray(input.exclusions) ? input.exclusions : DEFAULT_ARTIFACT_EXCLUSIONS);
     const cap = Number.isFinite(input.cap) && (input.cap as number) >= 0 ? (input.cap as number) : DEFAULT_CAP;
+    const excluded = Array.isArray(input.excludePaths) && input.excludePaths.length > 0
+        ? new Set(input.excludePaths.map((p) => normalizeVaultPath(p)).filter((p): p is string => p !== null))
+        : null;
 
     // path -> newest mtime seen for it (dedupe keeps the freshest touch).
     const newestTouch = new Map<string, number>();
@@ -150,6 +224,9 @@ export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
         const rel = normalizeVaultPath(change.path);
         if (!rel) continue;
         if (!rel.toLowerCase().endsWith('.md')) continue;
+        // Cross-talk fence (multi-panel): a file another panel's run named is
+        // theirs, not mine.
+        if (excluded && excluded.has(rel)) continue;
         const segments = rel.split('/');
         // The file itself is the last segment; exclusions are DIRECTORY names.
         if (segments.slice(0, -1).some((segment) => exclusions.has(segment))) continue;

@@ -1,7 +1,7 @@
 import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App, TFile, TAbstractFile } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
 import { toolLabel } from './toolPresentation';
-import { ArtifactChange, ARTIFACT_STORE_CAP, filterRunArtifacts } from './runArtifacts';
+import { ArtifactChange, ARTIFACT_STORE_CAP, extractTouchedPaths, filterRunArtifacts, RunArtifactResult } from './runArtifacts';
 import { AgentBackend, LLMRequest, RequestState, QueueState, StallWarningInfo, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
@@ -791,7 +791,13 @@ private deleteConversation(entry: SessionEntry): void {
         let streamingEl: HTMLElement | null = null;
         // Deliverable C: vault listeners for the live output list, torn down
         // in `finally` so collection never outlives the run (增量、非轮询).
-        let stopArtifactCollector: { dispose: () => void; finalFiles: () => string[] } | null = null;
+        let stopArtifactCollector: { dispose: () => void; finalFiles: () => string[]; displayFiles: () => RunArtifactResult } | null = null;
+        // Cross-talk fence (multi-panel): the paths THIS run's own tools named
+        // (write/edit path, bash command, ipython source). Published by
+        // reference so sibling panels can fence them out of their own windows,
+        // and grown by onToolStart below.
+        const ownedPaths = new Set<string>();
+        this.plugin.setRunClaims(this.panelId, ownedPaths);
         // Own this run: late callbacks from a superseded run (clear/switch/new
         // session raced a stream event) compare against activeRunId and drop.
         const runId = ++this.runSeq;
@@ -819,7 +825,7 @@ private deleteConversation(entry: SessionEntry): void {
             // Streaming assistant card (chat style: no mode badge)
             streamingEl = this.chatHistory.addProgressMessage('', 'chat');
             this.runCardEl = streamingEl;
-            stopArtifactCollector = this.startRunArtifactCollector(streamingEl, isCurrent);
+            stopArtifactCollector = this.startRunArtifactCollector(streamingEl, isCurrent, ownedPaths);
             let accumulated = '';
             // Concise mode: process output collapses to ONE status line
             // (tool progress / "generating"), only the final result renders.
@@ -878,6 +884,9 @@ private deleteConversation(entry: SessionEntry): void {
                     // args arrive raw from the RPC payload; ALL display
                     // shaping happens in toolPresentation.ts.
                     const label = toolLabel(toolName, args);
+                    // Ownership bookkeeping (display shaping stays in
+                    // toolPresentation): remember every path this run mentions.
+                    for (const p of extractTouchedPaths(toolName, args, this.vaultPath())) ownedPaths.add(p);
                     if (concise) {
                         toolCount++;
                         this.chatHistory.updateRunStatus(streamingEl!, `${this.statusTag()} ⚙ ${label} · 第 ${toolCount} 步…`);
@@ -987,6 +996,15 @@ private deleteConversation(entry: SessionEntry): void {
             // (finalizeRunCard preserves it — closing evidence).
             if (stopArtifactCollector) {
                 const artifacts = stopArtifactCollector.finalFiles();
+                // The live list was painted by the last vault event, which may
+                // predate the sibling run's claims (multi-panel fence lands on
+                // the NEXT pass). Repaint once with the final list so the card
+                // shows exactly what gets persisted.
+                if (streamingEl?.isConnected) {
+                    const shown = stopArtifactCollector.displayFiles();
+                    this.chatHistory.updateRunArtifacts(streamingEl, shown.files, shown.overflow,
+                        (p) => this.openNoteInWorkspace(p));
+                }
                 stopArtifactCollector.dispose();
                 stopArtifactCollector = null;
                 // Persist for replay. This `finally` is the ONLY teardown of
@@ -1045,8 +1063,27 @@ private deleteConversation(entry: SessionEntry): void {
     private startRunArtifactCollector(
         streamingEl: HTMLElement,
         isCurrent: () => boolean,
-    ): { dispose: () => void; finalFiles: () => string[] } {
+        ownedPaths: Set<string>,
+    ): { dispose: () => void; finalFiles: () => string[]; displayFiles: () => RunArtifactResult } {
         const runStartMs = Date.now();
+        // Vault events are GLOBAL: with two runs live, my window also contains
+        // the other panel's writes, so the window rule alone made both cards
+        // (and both persisted conversation records) claim the same file
+        // (2026-09-11 user report). While another run is live, require the path
+        // to be one THIS run's tools named; a lone run keeps the old rule, so
+        // nothing is lost when tool args are opaque.
+        const collect = (cap?: number) => {
+            // Fence out what a sibling panel named; keep anything I named too
+            // (both panels writing one file → whoever names it keeps it).
+            const exclude = this.plugin.pathsClaimedByOthers(this.panelId)
+                .filter((p) => !ownedPaths.has(p));
+            return filterRunArtifacts({
+                changes,
+                runStartMs,
+                ...(cap !== undefined ? { cap } : {}),
+                ...(exclude.length > 0 ? { excludePaths: exclude } : {}),
+            });
+        };
         const changes: ArtifactChange[] = [];
         // `created` must survive into the change record: shared roots (the
         // vault root) only accept files this run created, so a create and a
@@ -1073,7 +1110,7 @@ private deleteConversation(entry: SessionEntry): void {
             }
             changes.push({ path: file.path, mtimeMs: file.stat.mtime, created, pipelineOwned }); // Obsidian reports mtime in ms
             if (!isCurrent()) return;
-            const { files, overflow } = filterRunArtifacts({ changes, runStartMs });
+            const { files, overflow } = collect();
             // Reuse the existing opener — no bespoke workspace logic here.
             this.chatHistory.updateRunArtifacts(streamingEl, files, overflow,
                 (p) => this.openNoteInWorkspace(p));
@@ -1089,7 +1126,10 @@ private deleteConversation(entry: SessionEntry): void {
             // Same filterRunArtifacts rules as the live card — only the cap
             // widens to the store's (the card's display cap stays a display
             // detail), so what gets persisted is exactly what the rules allow.
-            finalFiles: () => filterRunArtifacts({ changes, runStartMs, cap: ARTIFACT_STORE_CAP }).files,
+            finalFiles: () => collect(ARTIFACT_STORE_CAP).files,
+            // The card's own final shape (display cap + "+N"): repainted at
+            // teardown so the card and the persisted list can never disagree.
+            displayFiles: () => collect(),
         };
     }
 

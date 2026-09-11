@@ -243,6 +243,7 @@ export class LLMPlugin extends Plugin {
 
     /** Drop the registry entry of a closed panel whose run just landed. */
     reapDetachedPanel(id: string): void {
+        if (!this.panels.has(id)) this.runClaims.delete(id);
         const panel = this.panels.get(id);
         if (panel && panel.view === null && !panel.service.isBusy()) {
             this.panels.delete(id);
@@ -262,6 +263,35 @@ export class LLMPlugin extends Plugin {
      */
     mayAdoptNewestSession(): boolean {
         return this.panels.size <= 1;
+    }
+
+    /**
+     * Paths each panel's latest run has NAMED in its own tool args (the Set is
+     * published by reference at run start and grows as the run works). Used as
+     * the cross-talk fence between concurrent panels: vault events are global,
+     * so without it every panel claims every file written inside its window
+     * (2026-09-11 user report).
+     */
+    private runClaims = new Map<string, Set<string>>();
+
+    /** Publish (by reference) the running panel's claimed paths. */
+    setRunClaims(panelId: string, paths: Set<string>): void {
+        this.runClaims.set(panelId, paths);
+    }
+
+    /**
+     * Paths OTHER panels' runs named. A panel keeps its claims until its next
+     * run replaces them (cleared in startNewRun) or it is closed — so a run
+     * that has just finished still fences its files out of a sibling's late
+     * final pass.
+     */
+    pathsClaimedByOthers(panelId: string): string[] {
+        const out = new Set<string>();
+        for (const [id, paths] of this.runClaims) {
+            if (id === panelId) continue;
+            for (const p of paths) out.add(p);
+        }
+        return [...out];
     }
 
     /** Introspection for dev tooling (CDP / backend-probe dual-panel run). */
