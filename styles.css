@@ -2302,6 +2302,41 @@ body {
 }
 
 /* ==========================================================================
+   Session output bar: the persisted 「本会话产出」 list lives in a
+   NON-scrolling strip above the input, so it stays reachable wherever the
+   history is scrolled (the old top-of-history mount needed a manual
+   scroll-up). Collapsed by default to its one-line header.
+   ========================================================================== */
+.llm-session-artifacts-bar {
+  display: none;
+  /* An expanded list of up to 50 paths scrolls itself, never the page. */
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+.llm-session-artifacts-bar.is-visible {
+  display: block;
+}
+
+.llm-session-artifacts-bar .llm-run-artifacts {
+  margin-top: 0;
+}
+
+.llm-session-artifacts-bar .llm-run-artifacts-title {
+  cursor: pointer;
+  user-select: none;
+}
+
+.llm-session-artifacts-bar .llm-run-artifacts-title:hover {
+  color: var(--text-normal);
+}
+
+.llm-session-artifacts-bar .llm-run-artifacts.is-collapsed .llm-run-artifact-file,
+.llm-session-artifacts-bar .llm-run-artifacts.is-collapsed .llm-run-artifacts-more {
+  display: none;
+}
+
+/* ==========================================================================
    Extension UI bridge: widgets (ctx.ui.setWidget) + status (ctx.ui.setStatus)
    ========================================================================== */
 

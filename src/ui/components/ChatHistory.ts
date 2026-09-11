@@ -25,6 +25,8 @@ export class ChatHistory {
     private pendingScroll = false;
     /** Extension widgets by key (ctx.ui.setWidget) - one card per key. */
     private extWidgets = new Map<string, HTMLElement>();
+    /** Session output bar expansion (view state; never persisted). */
+    private sessionArtifactsExpanded = false;
     /** Smart follow-scrolling (ChatGPT/Claude convention): auto-follow only
      * while the user is at/near the bottom; scrolling up pauses following
      * until the jump-to-latest button (or a new user message) resumes it. */
@@ -1190,24 +1192,51 @@ export class ChatHistory {
     }
 
     /**
-     * Replayed-conversation output list: the paths SessionStore persisted at
-     * run end, pinned to the TOP of `container` (before the jsonl replay
-     * paints under it). Same rows as the live card via renderArtifactBox —
-     * the label differs (本会话 vs 本轮). Empty list renders NOTHING: an
-     * orphan title on every pre-feature conversation is worse than silence.
+     * Session-level output list, mounted by LLMView in the NON-scrolling strip
+     * above the input (`.llm-session-artifacts-bar`, styled in styles.css).
+     * Its previous home was the TOP of the history scroller —
+     * correct data in an unreachable place: a replay ends at the bottom, so
+     * the user had to scroll up to find it (2026-09-11 feedback).
+     *
+     * Collapsed by default to a one-line header (「📄 本会话产出 · N ▸」);
+     * clicking the header toggles the rows, which come from the SAME
+     * renderArtifactBox the run card uses (row markup exists exactly once).
+     * Empty list renders NOTHING: an orphan title on every pre-feature
+     * conversation is worse than silence. Expansion is view state only —
+     * never persisted (same tier as the other droppable UI metadata).
      */
-    public showSessionArtifacts(container: HTMLElement, files: string[], onOpen?: (path: string) => void): void {
-        if (files.length === 0) return;
-        const box = this.renderArtifactBox(container, files, 0, '📄 本会话产出', onOpen);
-        container.insertBefore(box, container.firstChild);
+    public renderSessionArtifactsBar(el: HTMLElement, files: string[], onOpen?: (path: string) => void): void {
+        if (files.length === 0) {
+            el.empty();
+            el.removeClass('is-visible');
+            this.sessionArtifactsExpanded = false;
+            return;
+        }
+        el.addClass('is-visible');
+        const chevron = this.sessionArtifactsExpanded ? '▾' : '▸';
+        const label = `📄 本会话产出 · ${files.length} ${chevron}`;
+        const box = this.renderArtifactBox(el, files, 0, label, onOpen);
+        // The title is the box's first child and survives row rebuilds, but
+        // renderArtifactBox only paints it at creation — the count changes on
+        // every re-render, so set it (and the toggle) here, not there.
+        const title = box.firstElementChild as HTMLElement | null;
+        if (title) {
+            title.setText(label);
+            title.setAttribute('aria-expanded', String(this.sessionArtifactsExpanded));
+            title.onclick = () => {
+                this.sessionArtifactsExpanded = !this.sessionArtifactsExpanded;
+                this.renderSessionArtifactsBar(el, files, onOpen);
+            };
+        }
+        box.toggleClass('is-collapsed', !this.sessionArtifactsExpanded);
     }
 
     /**
      * THE single artifact-box builder: find-or-create `.llm-run-artifacts`
      * under `parent` with `title`, then rebuild the clickable file rows plus
      * a "+N" overflow line. updateRunArtifacts (live run card) and
-     * showSessionArtifacts (replay header) share this implementation — row
-     * markup exists exactly once in this file.
+     * renderSessionArtifactsBar (session strip) share this implementation —
+     * row markup exists exactly once in this file.
      */
     private renderArtifactBox(
         parent: HTMLElement,

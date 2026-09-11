@@ -36,6 +36,8 @@ export class LLMView extends ItemView {
     private chatHistory: ChatHistory;
     private inputArea: InputArea;
     private conversationPanel: ConversationPanel;
+    /** Non-scrolling strip above the input; repainted via refreshSessionArtifactsBar. */
+    private sessionArtifactsBarEl: HTMLElement;
     private requestState: RequestState = {
         isLoading: false,
         error: null,
@@ -123,12 +125,11 @@ export class LLMView extends ItemView {
         const cfg = this.plugin.settings.piModeConfig;
         const file = this.llmService.getActiveSessionFile()
             ?? SessionIndex.latestFile(cfg, this.vaultPath());
-        // Reopening the app must not amnesiate the output list either: mount
-        // the persisted one on top before the replay paints below it.
-        this.chatHistory.showSessionArtifacts(this.chatHistory.container,
-            this.existingSessionArtifacts(this.activeSessionIdForHighlight()),
-            (p) => this.openNoteInWorkspace(p));
         this.replaySessionFile(file);
+        // Reopening the app must not amnesiate the output list either — but
+        // the bar lives OUTSIDE the scroller, so it is painted after the
+        // replay and never fights the replay's scroll-to-bottom.
+        this.refreshSessionArtifactsBar(this.activeSessionIdForHighlight());
     }
 
     /** Inject the persisted chat font scale as a CSS variable on the view. */
@@ -155,6 +156,12 @@ export class LLMView extends ItemView {
             }
             void this.startNewRun(prompt);
         };
+
+        // Session-level output list: a NON-scrolling strip above the input so
+        // it stays reachable wherever the history is scrolled (the old
+        // top-of-history mount required a manual scroll-up). Hidden while the
+        // conversation has no persisted output.
+        this.sessionArtifactsBarEl = chatContainer.createDiv({ cls: 'llm-session-artifacts-bar' });
 
         const inputContainer = chatContainer.createDiv();
         this.inputArea = new InputArea(inputContainer, this.app);
@@ -390,6 +397,19 @@ private existingSessionArtifacts(sessionId: string | null): string[] {
         .filter((p) => this.app.vault.getAbstractFileByPath(p) !== null);
 }
 
+/**
+ * Repaint the session output bar for `sessionId` (null = hidden). Paths that
+ * left the vault are dropped by existingSessionArtifacts, so a deleted output
+ * never leaves a dead row. The bar lives OUTSIDE the chat scroller — nothing
+ * else repaints it — so every session change calls this explicitly.
+ */
+private refreshSessionArtifactsBar(sessionId: string | null): void {
+    this.chatHistory.renderSessionArtifactsBar(
+        this.sessionArtifactsBarEl,
+        this.existingSessionArtifacts(sessionId),
+        (p) => this.openNoteInWorkspace(p));
+}
+
 /** Command entry: Obsidian quick-switcher grammar over conversation titles. */
 public openConversationPicker(): void {
     const entries = this.buildConversationEntries();
@@ -518,14 +538,14 @@ private async openConversation(entry: SessionEntry): Promise<void> {
         await this.plugin.sessionStore.setLastActive(this.backend(), entry.sessionId);
         this.invalidateRun();
         this.chatHistory.clear();
-        // 「本会话产出」mounts on top BEFORE the replay so it precedes the
-        // restored messages. The id is the same canonical jsonl id the
-        // capture side writes with (SessionEntry.sessionId ≡
-        // activeSessionIdForHighlight — the list highlight compares them).
-        this.chatHistory.showSessionArtifacts(this.chatHistory.container,
-            this.existingSessionArtifacts(entry.sessionId),
-            (p) => this.openNoteInWorkspace(p));
+        // The bar is NOT inside the scroller, so clear() above cannot have
+        // removed it: this explicit repaint is the only thing that keeps the
+        // previous conversation's list from lingering. The id is the same
+        // canonical jsonl id the capture side writes with
+        // (SessionEntry.sessionId ≡ activeSessionIdForHighlight — the list
+        // highlight compares them).
         this.replaySessionFile(entry.file);
+        this.refreshSessionArtifactsBar(entry.sessionId);
         this.conversationPanel.hide();
         new Notice(`已切换对话：${entry.title}`);
     } catch (e) {
@@ -560,6 +580,7 @@ private deleteConversation(entry: SessionEntry): void {
                 await this.plugin.sessionStore.setLastActive(this.backend(), null);
                 this.invalidateRun();
                 this.chatHistory.clear();
+                this.refreshSessionArtifactsBar(null);
             }
             this.conversationPanel.refresh();
             new Notice('已删除对话（文件移入 .trash，可手动恢复）');
@@ -839,7 +860,19 @@ private deleteConversation(entry: SessionEntry): void {
                 // session id (fallback: persisted last-active).
                 const sessionId = this.activeSessionIdForHighlight();
                 if (sessionId) {
-                    void this.plugin.sessionStore.addSessionArtifacts(sessionId, artifacts);
+                    // Awaited (not fire-and-forget): the session bar is
+                    // repainted right after and must already include THIS
+                    // run's output — a racing write would leave a stale count
+                    // until the next reopen. Failure is swallowed into a log
+                    // line on purpose: this is a `finally` block, so a throw
+                    // here would mask the run's own error AND skip the
+                    // teardown below it.
+                    try {
+                        await this.plugin.sessionStore.addSessionArtifacts(sessionId, artifacts);
+                    } catch (e) {
+                        console.error('SmartPi: failed to persist session artifacts', e);
+                    }
+                    this.refreshSessionArtifactsBar(sessionId);
                 }
             }
             this.stopConnectingPoll();
@@ -1079,6 +1112,7 @@ private async handleDialogRequest(req: any): Promise<any> {
             this.invalidateRun();
             this.chatHistory.clear();
             this.chatHistory.showEmptyState();
+            this.refreshSessionArtifactsBar(null);
             this.conversationPanel.refresh();
             new Notice('🧹 新对话已开始（旧对话保留在对话列表）');
         } catch (e) {
