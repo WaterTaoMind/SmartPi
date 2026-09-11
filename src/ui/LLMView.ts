@@ -197,6 +197,8 @@ export class LLMView extends ItemView {
         // agent — so it must not run at panel open. InputArea fires this the
         // first time the user actually types "/".
         this.inputArea.onNeedSlashCommands = () => { void this.ensureSlashCommands(); };
+        // Multi-panel entry point (see InputArea.newPanelBtn).
+        this.inputArea.onNewPanel = () => { void this.plugin.openNewPanel(); };
 
         // Conversation list sheet (overlays the chat area)
         this.conversationPanel = new ConversationPanel(chatContainer, {

@@ -61,7 +61,7 @@ export class LLMPlugin extends Plugin {
         });
         this.addCommand({
             id: 'new-panel',
-            name: 'SmartPi: 新面板（多任务并行）',
+            name: '新面板（多任务并行）',
             callback: () => { void this.openNewPanel(); },
         });
         this.addCommand({
@@ -85,7 +85,7 @@ export class LLMPlugin extends Plugin {
         });
         this.addCommand({
             id: 'new-session',
-            name: 'SmartPi: New session (clear conversation context)',
+            name: 'New session (clear conversation context)',
             callback: () => {
                 // 语义 2: the ACTIVE panel, not "the first leaf".
                 const view = this.activePanelView();

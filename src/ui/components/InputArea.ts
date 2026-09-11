@@ -1,5 +1,5 @@
 import { App } from 'obsidian';
-import { SendIcon, StopIcon, NewSessionIcon, HistoryIcon, EyeIcon } from '../../constants/icons';
+import { SendIcon, StopIcon, NewSessionIcon, HistoryIcon, EyeIcon, PlusIcon } from '../../constants/icons';
 import { AgentCommand } from '../../core/types';
 import { CommandSuggestPopup } from './CommandSuggestPopup';
 import { applyCommand, filterCommands, findSlashTrigger, SlashTrigger } from '../commandSuggest';
@@ -27,6 +27,7 @@ export class InputArea {
     private modeToggleEl: HTMLElement;
     private insertBtn: HTMLButtonElement;
     private queueBtn: HTMLButtonElement;
+    private newPanelBtn: HTMLButtonElement;
     private newSessionBtn: HTMLButtonElement;
     private historyBtn: HTMLButtonElement;
     private verbosityBtn: HTMLButtonElement;
@@ -47,6 +48,8 @@ export class InputArea {
     public onSendAsQueue: () => void = () => {};
     public onCancelRequest: () => void = () => {};
     public onNewSession: () => void = () => {};
+    /** Open a SECOND SmartPi panel (multi-panel: parallel, isolated runs). */
+    public onNewPanel: () => void = () => {};
     public onToggleHistory: () => void = () => {};
     public onToggleVerbosity: () => void = () => {};
 
@@ -111,6 +114,17 @@ export class InputArea {
         });
         this.historyBtn.innerHTML = HistoryIcon;
         this.historyBtn.addEventListener('click', () => this.onToggleHistory());
+
+        // New panel (multi-panel, 2026-09-11): the ribbon icon and "Open
+        // SmartPi" now REVEAL the existing panel instead of recreating it —
+        // correct, but it made the parallel-panel feature command-palette-only.
+        // This low-profile button is the visible way in.
+        this.newPanelBtn = controls.createEl('button', {
+            cls: 'llm-new-session-button llm-new-panel-button',
+            attr: { 'data-tooltip': '新面板：并行跑另一个任务（各自独立进程与会话）' }
+        });
+        this.newPanelBtn.innerHTML = PlusIcon;
+        this.newPanelBtn.addEventListener('click', () => this.onNewPanel());
 
         // New-session: a low-profile always-visible affordance (state change
         // is human-triggered per the "纯被动工具" positioning). Disabled while
