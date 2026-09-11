@@ -57,6 +57,17 @@ const PRIME_SETTLE_GRACE_MS = 2000;
  * after the true final agent_end (queue cleanup, extension hooks) and
  * cancelling on them would hang the settle forever.
  */
+/**
+ * The backend's "a run is already in flight" refusal wording (pi and prime
+ * share it). A plain `prompt` is rejected in that state, and the message names
+ * the remedy — so seeing it means: this side is idle while the agent is not,
+ * and the message should be *queued*, not failed. That divergence is real
+ * under prime: a user-facing turn can look finished (we settled) while an
+ * autonomous continuation still runs (2026-09-11: the user's second message in
+ * a reopened conversation died on this raw RPC error).
+ */
+const AGENT_BUSY_REFUSAL_RE = /already processing|streamingBehavior/i;
+
 const PRIME_SETTLE_CANCEL_EVENTS = new Set([
     'agent_start',
     'auto_retry_start',
@@ -2170,33 +2181,75 @@ export class PiAgentService {
                 cleanup: abortCleanup,
             };
             this.pendingRequests.push(entry);
+            const fail = (e: Error) => this.rejectRequestEntry(entry, wasBusy, e);
+            /**
+             * Idle here + busy there: requeue instead of failing. The backend
+             * refused our `prompt` because a run it still owns is in flight
+             * (under prime: an autonomous continuation after the turn we
+             * already settled) and it named the remedy. Deliver the user's
+             * message as a follow-up — it lands in the live run's queue and the
+             * reply streams into this very card. Returns true when it took over
+             * the request's fate.
+             *
+             * Both transports land here: `sendCommand` REJECTS on a
+             * success:false response (that is where the refusal actually
+             * arrives), and resolves non-success only for other callers.
+             */
+            const requeueIfAgentBusy = (raw: string): boolean => {
+                if (wasBusy || reqType !== 'prompt' || !AGENT_BUSY_REFUSAL_RE.test(raw)) return false;
+                this.slog.warn('⏳', 'agent still busy after our settle — requeueing the message as a follow-up');
+                request.onNotify?.({
+                    id: 'busy-requeue',
+                    method: 'notify',
+                    title: 'SmartPi',
+                    message: 'Agent 还在处理上一轮任务，这条消息已改为排队，处理完会回你。',
+                });
+                this.sendCommand({ type: 'follow_up', message: request.prompt }, 60000)
+                    .then((second) => {
+                        if (second.success) return; // queued: resolves at settled
+                        fail(new Error(second.error || 'follow_up command failed'));
+                    })
+                    .catch((e) => fail(e instanceof Error ? e : new Error(String(e))));
+                return true;
+            };
             this.sendCommand(cmd, 60000)
                 .then((response) => {
                     if (!response.success) {
-                        // Command refused (busy prompt without behavior, or
-                        // preflight rejection) - this request never ran.
-                        const idx = this.pendingRequests.indexOf(entry);
-                        if (idx >= 0) this.pendingRequests.splice(idx, 1);
-                        if (!wasBusy && this.pendingRequests.length === 0) {
-                            this.setIdle();
-                            this.cancelNoRunWatchdog();
-                        }
-                        entry.reject(new Error(response.error || `${reqType} command failed`));
+                        if (requeueIfAgentBusy(response.error || '')) return;
+                        // Any other refusal (preflight rejection etc.): this
+                        // request never ran — drop it and surface the reason.
+                        fail(new Error(response.error || `${reqType} command failed`));
                     } else if (reqType === 'prompt') {
                         this.promptAckAt = Date.now();
                     }
                     // success: run is live; resolution happens at agent_settled
                 })
                 .catch((e) => {
-                    const idx = this.pendingRequests.indexOf(entry);
-                    if (idx >= 0) this.pendingRequests.splice(idx, 1);
-                    if (!wasBusy && this.pendingRequests.length === 0) {
-                        this.setIdle();
-                        this.cancelNoRunWatchdog();
-                    }
-                    entry.reject(e instanceof Error ? e : new Error(String(e)));
+                    const msg = e instanceof Error ? e.message : String(e);
+                    if (requeueIfAgentBusy(msg)) return;
+                    fail(e instanceof Error ? e : new Error(msg));
                 });
         });
+    }
+
+    /**
+     * A command-level refusal/failure: this request never ran, so drop its
+     * pending entry and — when it was the only one and it did not join a run —
+     * restore idle and disarm the no-run watchdog. Single path for every
+     * rejection source (refusal, failed requeue, sendCommand throw).
+     */
+    private rejectRequestEntry(
+        entry: { resolve: (v: LLMResponse) => void; reject: (e: Error) => void; cleanup?: () => void },
+        wasBusy: boolean,
+        err: Error,
+    ): void {
+        const idx = this.pendingRequests.indexOf(entry);
+        if (idx >= 0) this.pendingRequests.splice(idx, 1);
+        if (!wasBusy && this.pendingRequests.length === 0) {
+            this.setIdle();
+            this.cancelNoRunWatchdog();
+        }
+        entry.reject(err);
     }
 
     /**

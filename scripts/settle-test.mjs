@@ -111,6 +111,9 @@ const onPrompt = (message) => {
         emit({ type: 'agent_start' }, 3200);
         delta('ORPHAN', 3300);
         end('ORPHAN', 3400);
+    } else if (message.indexOf('scenario:busyrefuse') === 0) {
+        // Never reached: this scenario's plain prompt is REFUSED before a run
+        // (the plugin is idle, the agent is not — see cmd handling below).
     } else if (message.indexOf('scenario:compactprobe') === 0) {
         // PROBE (never asserted): does compaction_end-without-continue
         // exist? If the fork never emits it, the request hangs here by
@@ -131,8 +134,22 @@ rl.on('line', (line) => {
             data: { sessionId: 'fake-session', sessionFile: '/tmp/fake.jsonl',
                 sessionActions: { queuedCount: 0, steering: [], followUps: [] } } });
     } else if (cmd.type === 'prompt') {
-        out({ type: 'response', id: cmd.id, command: 'prompt', success: true, data: {} });
-        onPrompt(String(cmd.message || ''));
+        if (String(cmd.message || '').indexOf('scenario:busyrefuse') === 0) {
+            // Plugin-side idle, agent-side busy: refuse with the backend's own
+            // wording. The service must requeue this message as follow_up.
+            out({ type: 'response', id: cmd.id, command: 'prompt', success: false,
+                error: 'Agent is already processing. ' +
+                    "Specify streamingBehavior ('steer' or 'followUp') to queue the message." });
+        } else {
+            out({ type: 'response', id: cmd.id, command: 'prompt', success: true, data: {} });
+            onPrompt(String(cmd.message || ''));
+        }
+    } else if (cmd.type === 'follow_up') {
+        // The requeued message is delivered inside the live run.
+        out({ type: 'response', id: cmd.id, command: 'follow_up', success: true, data: {} });
+        emit({ type: 'agent_start' }, 30);
+        delta('Q', 60);
+        end('Q-answer', 100);
     } else if (cmd.id) {
         out({ type: 'response', id: cmd.id, command: cmd.type, success: true, data: {} });
     }
@@ -171,12 +188,13 @@ function readIo() {
 }
 
 let tokenSeq = 0;
-async function drive(scenario, warnSeconds) {
+async function drive(scenario, warnSeconds, extra = {}) {
     const token = `${scenario}#${++tokenSeq}`;
     const prompt = `scenario:${scenario}#${token}`;
     const service = new PiAgentService(makeSettings(warnSeconds));
     const chunks = [];
     const warns = [];
+    const notifies = [];
     service.setStallHandler((info) => warns.push(info));
     const t0 = Date.now();
     let resolutions = 0;
@@ -185,6 +203,8 @@ async function drive(scenario, warnSeconds) {
     const done = service.sendRequest({
         prompt,
         onStreamChunk: (c) => chunks.push({ t: Date.now(), c }),
+        onNotify: (req) => notifies.push(req && req.message),
+        ...extra,
     }).then(
         (r) => { resolutions++; lastText = r.result; resolveT = Date.now(); },
         (e) => { lastText = `REJECTED:${e && e.message}`; },
@@ -199,7 +219,7 @@ async function drive(scenario, warnSeconds) {
         if (hit) {
             const ackAt = Date.now();
             return {
-                service, chunks, warns, done, token,
+                service, chunks, warns, notifies, done, token,
                 elapsed: () => Date.now() - t0,
                 // Latency anchor: cold start (spawn + login-shell env +
                 // readiness probes) is shared and slow under concurrency;
@@ -228,13 +248,14 @@ async function withTimeout(promise, ms, label) {
 }
 
 // Six scenarios, concurrent — each pins its own child pid.
-const [trail, quiet, slow, silent, orphan, probe] = await Promise.all([
+const [trail, quiet, slow, silent, orphan, probe, busyRef] = await Promise.all([
     drive('trail', 60),
     drive('quiet', 60),
     drive('slowstart', 60),
     drive('runsilence', 1),
     drive('orphan', 60),
     drive('compactprobe', 60),
+    drive('busyrefuse', 60),
 ]);
 
 // T-trail: trailing message_end/turn_end/empty-queue/setStatus must not
@@ -285,12 +306,27 @@ try {
 }
 probe.shutdown();
 
+// T-busyrefuse: an "already processing" refusal must be requeued as follow_up
+// (the message is not lost, no failure surfaces) and still resolve with the
+// run's answer — plus the user is told it was queued.
+await withTimeout(busyRef.done, 6000, 'busyrefuse resolve');
+const busyR = busyRef.result();
+const busyIo = readIo().filter((r) => r.ev === 'got' && r.cmd
+    && String(r.cmd.message || '').includes(busyRef.token));
+const busyFollowUp = busyIo.find((r) => r.cmd.type === 'follow_up');
+const okBusyRef = busyR.resolutions === 1 && busyR.lastText === 'Q-answer'
+    && !!busyFollowUp && !busyIo.some((r) => r.cmd.type === 'prompt' && r !== busyIo[0])
+    && busyRef.notifies.some((m) => typeof m === 'string' && m.includes('排队'));
+busyRef.shutdown();
+
 const checks = [
     ['trailing-events-settle', okTrail, `result=${JSON.stringify(trailR)}`],
     ['quiet-prompt-watchdog', okQuiet, `result=${JSON.stringify(quietR)} ackDt=${quietDt}`],
     ['slow-start-no-early-fire', okSlow, `result=${JSON.stringify(slowR)} ackDt=${slowDt}`],
     ['run-silence-warns', okSilent, `warns=${JSON.stringify(silent.warns.map((w) => ({ first: w.first, tool: w.toolName, msg: w.message })))}`],
     ['orphan-drops-silently', okOrphan, `result=${JSON.stringify(orphanR)} postChunks=${postChunks.length}`],
+    ['busy-refusal-requeues-as-follow-up', okBusyRef,
+        `result=${JSON.stringify(busyR)} followUp=${!!busyFollowUp} cmds=${JSON.stringify(busyIo.map((r) => r.cmd.type))} notifies=${JSON.stringify(busyRef.notifies)}`],
 ];
 let failed = 0;
 for (const [name, ok, detail] of checks) {
