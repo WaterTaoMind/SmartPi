@@ -2309,6 +2309,11 @@ body {
    ========================================================================== */
 .llm-session-artifacts-bar {
   display: none;
+  /* The chat container is a flex column whose content can exceed its height
+     (long history + tall input). Without this the bar silently loses the
+     shrink lottery and collapses to ~3px — visible in the DOM, invisible to
+     the user (2026-09-11 bug). The history wrapper owns the shrinking. */
+  flex: 0 0 auto;
   /* An expanded list of up to 50 paths scrolls itself, never the page. */
   max-height: 40vh;
   overflow-y: auto;
