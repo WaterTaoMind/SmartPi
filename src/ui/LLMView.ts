@@ -373,6 +373,14 @@ private backend(): AgentBackend {
     return this.plugin.settings.piModeConfig.agentBackend || 'pi';
 }
 
+/** `provider/model` as configured - named by model-unavailable errors so the
+ *  user knows WHICH knobs to turn (command palette 「切换模型…」 or the
+ *  provider's credentials) instead of reading a bare 401/429. */
+private modelLabel(): string {
+    const cfg = this.plugin.settings.piModeConfig;
+    return `${cfg.provider}/${cfg.model}`;
+}
+
 private buildConversationEntries(): SessionEntry[] {
     return SessionIndex.listSessions(
         this.plugin.settings.piModeConfig,
@@ -475,7 +483,7 @@ public async openModelPicker(): Promise<void> {
         connecting.hide();
         // Reaching here means spawn/RPC failed, not that the catalog is
         // empty — say which, with the actionable guidance.
-        new Notice('获取模型列表失败：' + friendlyAgentError(e, this.backend()));
+        new Notice('获取模型列表失败：' + friendlyAgentError(e, this.backend(), this.modelLabel()));
         return;
     }
     connecting.hide();
@@ -496,7 +504,7 @@ public async openModelPicker(): Promise<void> {
             }
             this.offerThinkingLevel(m);
         } catch (e) {
-            new Notice('切换模型失败：' + friendlyAgentError(e, this.backend()));
+            new Notice('切换模型失败：' + friendlyAgentError(e, this.backend(), this.modelLabel()));
         }
     }).open();
 }
@@ -512,7 +520,7 @@ private offerThinkingLevel(m: AgentModelInfo): void {
                 await this.llmService.setAgentThinkingLevel(level);
                 new Notice(`思考强度已设为 ${level}`);
             } catch (e) {
-                new Notice('设置思考强度失败：' + friendlyAgentError(e, this.backend()));
+                new Notice('设置思考强度失败：' + friendlyAgentError(e, this.backend(), this.modelLabel()));
             }
         }).open();
     }).catch(() => { /* tiers unavailable - skip silently */ });
@@ -549,7 +557,7 @@ private async openConversation(entry: SessionEntry): Promise<void> {
         this.conversationPanel.hide();
         new Notice(`已切换对话：${entry.title}`);
     } catch (e) {
-        new Notice('切换对话失败：' + friendlyAgentError(e, this.backend()));
+        new Notice('切换对话失败：' + friendlyAgentError(e, this.backend(), this.modelLabel()));
     }
 }
 
@@ -667,7 +675,7 @@ private deleteConversation(entry: SessionEntry): void {
             // A queued message CAN fail on its own (process death, queue
             // refusal) - surface it instead of silently dropping the text
             // the user already saw painted as queued.
-            new Notice('排队消息发送失败：' + friendlyAgentError(e, this.backend()));
+            new Notice('排队消息发送失败：' + friendlyAgentError(e, this.backend(), this.modelLabel()));
         });
     }
 
@@ -833,7 +841,7 @@ private deleteConversation(entry: SessionEntry): void {
                     textEl.querySelector('.llm-run-status-line')?.remove();
                     const failure = `⚠️ ${error.name === 'AbortError'
                         ? 'Request cancelled'
-                        : 'Request failed: ' + friendlyAgentError(error, this.backend())}`;
+                        : 'Request failed: ' + friendlyAgentError(error, this.backend(), this.modelLabel())}`;
                     if (textEl.textContent) {
                         textEl.createDiv({ text: failure });
                     } else {
@@ -852,7 +860,7 @@ private deleteConversation(entry: SessionEntry): void {
                 new Notice('Request cancelled');
             } else {
                 console.error('SmartPi request failed:', error);
-                new Notice('SmartPi request failed: ' + friendlyAgentError(error, this.backend()));
+                new Notice('SmartPi request failed: ' + friendlyAgentError(error, this.backend(), this.modelLabel()));
             }
         } finally {
             // Stop collecting the moment this run is done/cancelled/superseded;
@@ -1126,7 +1134,7 @@ private async handleDialogRequest(req: any): Promise<any> {
             this.conversationPanel.refresh();
             new Notice('🧹 新对话已开始（旧对话保留在对话列表）');
         } catch (e) {
-            new Notice('新对话启动失败：' + friendlyAgentError(e, this.backend()));
+            new Notice('新对话启动失败：' + friendlyAgentError(e, this.backend(), this.modelLabel()));
         } finally {
             connecting.hide();
             this.newSessionInFlight = false;

@@ -18,7 +18,40 @@ export const AGENT_ERROR_PREFIX = 'SmartPi: ';
  * reported as "pi 未安装". Spawn/permission errors are therefore recognised by
  * their syscall (or by Node's "spawn <bin> ENOENT" wording), not by errno alone.
  */
-function classifyAgentError(e: unknown, raw: string, binName: string, backend: AgentBackend): string | null {
+/**
+ * Provider-side failures that mean "this model cannot run right now": revoked
+ * or wrong key, expired plan/quota, no permission, or a model the upstream has
+ * retired. Deliberately narrow — a plain 429 rate limit is NOT in here (it is
+ * transient and the retry chain owns it), and neither are tool errors that
+ * happen to contain digits.
+ */
+const MODEL_UNAVAILABLE_RE = new RegExp([
+    // credentials
+    'invalid api key', 'authentication fails', 'api key[^\\n]{0,40}invalid',
+    'unauthorized', 'not authorized', 'forbidden',
+    'credential[^\\n]{0,20}(invalid|expired|missing)',
+    // quota / plan
+    'quota[^\\n]{0,20}(exceeded|reached|exhausted)',
+    'insufficient[^\\n]{0,20}(balance|quota|credit|funds)',
+    'plan[^\\n]{0,30}expired', 'has expired',
+    // model retired upstream
+    'is not supported', 'no such model', 'model[^\\n]{0,30}not found',
+    // A bare status code is NOT enough: "grep: ... 401 lines scanned in 403
+    // files" is somebody else's error text (negative case in
+    // scripts/agent-errors-test.mjs). The code must arrive with an
+    // auth/credential word next to it.
+    '\\b40[13]\\b[^\\n]{0,80}(?:auth|api key|unauthor|forbidden|credential)',
+    '欠费', '余额', '额度', '未授权',
+].join('|'), 'i');
+
+function modelUnavailableGuidance(raw: string, modelLabel?: string): string | null {
+    if (!MODEL_UNAVAILABLE_RE.test(raw)) return null;
+    const who = modelLabel ? `配置的模型 ${modelLabel}` : '当前配置的模型';
+    return `${who} 不可用（key 失效／额度或套餐用尽／无权限／上游已下线该模型）。` +
+        '用命令面板的「切换模型…」换一个可用的；或先修好该 provider 的凭证再重试。';
+}
+
+function classifyAgentError(e: unknown, raw: string, binName: string, backend: AgentBackend, modelLabel?: string): string | null {
     const m = raw.toLowerCase();
     const errno = (e && typeof e === 'object' ? e as NodeJS.ErrnoException : null);
     const isSpawnFailure = !!errno?.syscall?.startsWith('spawn') || /\bspawn\s+\S+\s+e[a-z]+/.test(m);
@@ -41,6 +74,11 @@ function classifyAgentError(e: unknown, raw: string, binName: string, backend: A
     if (m.includes('no api key')) {
         return '未找到 API key：请在 ~/.pi/agent/auth.json 或 llm keys.json 中配置';
     }
+    // Model/key/plan unusable (2026-09-11: a revoked deepseek key and an
+    // expired zai plan both surfaced as raw "401 … Run /login" / "429 … plan
+    // has expired" with no hint that the fix is simply to pick another model).
+    const modelGuidance = modelUnavailableGuidance(raw, modelLabel);
+    if (modelGuidance) return modelGuidance;
     // Only OUR RPC-level timeouts (sendCommand) and socket timeouts — a
     // provider's "Request timed out (model: …)" is the model's problem, not
     // the transport's, and its own wording is more useful than ours.
@@ -76,10 +114,10 @@ function classifyAgentError(e: unknown, raw: string, binName: string, backend: A
  * The original text is always appended: guidance is a hint about a likely
  * cause, never a replacement for what actually failed.
  */
-export function friendlyAgentError(e: unknown, backend: AgentBackend): string {
+export function friendlyAgentError(e: unknown, backend: AgentBackend, modelLabel?: string): string {
     if (e instanceof Error && e.message.startsWith(AGENT_ERROR_PREFIX)) return e.message;
     const raw = e instanceof Error ? e.message : String(e);
     const binName = backend === 'prime' ? 'prime-agent' : 'pi';
-    const guidance = classifyAgentError(e, raw, binName, backend);
+    const guidance = classifyAgentError(e, raw, binName, backend, modelLabel);
     return guidance ? `${AGENT_ERROR_PREFIX}${guidance}\n（原始报错：${raw}）` : raw;
 }
