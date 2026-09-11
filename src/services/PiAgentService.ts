@@ -253,9 +253,68 @@ export class PiAgentService {
     /** A settle was held back because children were live; fire it when they drain. */
     private primeSettleDeferredForChildren = false;
 
-    constructor(settings: LLMPluginSettings, private app?: App) {
+    /**
+     * Panel identity (multi-panel support). `tag` prefixes every log line this
+     * service emits so concurrent panels are attributable at a glance (e.g.
+     * "[p2]"); `fresh` means the panel starts its OWN conversation: bind a new
+     * session id up-front and never adopt the newest jsonl on disk — that file
+     * is another live panel's session, and two agents on one session is what
+     * the daemon refuses (`already active in <workerId>`).
+     */
+    private panelTag: string = '';
+    /**
+     * Log wrapper = every `logger.*` call site in this file, so a per-instance
+     * panel tag costs one chokepoint instead of 56 edits. Delegates verbatim
+     * (data argument included).
+     */
+    private slog = {
+        debug: (icon: string, msg: string, data?: any) => logger.debug(icon, this.pt(msg), data),
+        info: (icon: string, msg: string, data?: any) => logger.info(icon, this.pt(msg), data),
+        warn: (icon: string, msg: string, data?: any) => logger.warn(icon, this.pt(msg), data),
+        error: (icon: string, msg: string, data?: any) => logger.error(icon, this.pt(msg), data),
+    };
+    private pt(msg: string): string {
+        return this.panelTag ? `${this.panelTag} ${msg}` : msg;
+    }
+    /**
+     * Panel was closed while this run was in flight (语义 3: 关面板不杀在飞
+     * run). Set by markPanelClosed; consumed by setIdle — the run finishes on
+     * the live process, and the process is disposed the moment it goes idle.
+     */
+    private panelClosed = false;
+    /** True for panels beyond the restored one (multi-panel 语义 1). */
+    private panelFresh = false;
+    /**
+     * Registry-supplied answer to "may I adopt the newest jsonl on disk?"
+     * (sole panel = yes, the legacy first-install behaviour; siblings alive =
+     * no). Consulted at spawn time only — see LLMPlugin.mayAdoptNewestSession.
+     */
+    private mayAdoptNewest: () => boolean = () => true;
+    /**
+     * A respawn was due (settings/model change, or a stale session discovered
+     * while a run was in flight) but the process is BUSY — 语义 ③: never kill
+     * a live run. The change is recorded here and applied at the next idle
+     * point (setIdle), so "settings never kill a busy process" has exactly one
+     * deferral channel no matter which detector fired it.
+     */
+    private pendingRespawnOnIdle = false;
+
+    constructor(settings: LLMPluginSettings, private app?: App,
+        panelOpts: { tag?: string; fresh?: boolean; mayAdoptNewest?: () => boolean } = {}) {
         this.settings = settings;
         this.piConfig = settings.piModeConfig;
+        this.panelTag = panelOpts.tag ? `[${panelOpts.tag}]` : '';
+        this.panelFresh = !!panelOpts.fresh;
+        if (panelOpts.mayAdoptNewest) this.mayAdoptNewest = panelOpts.mayAdoptNewest;
+        if (panelOpts.fresh && !this.currentSessionId) {
+            // Same fresh-id shape resetConversation/forgetActiveSession use
+            // (pi accepts it as --session-id; prime reattaches nothing).
+            this.currentSessionId =
+                'obsidian-' + (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`);
+            if (this.isPrime) {
+                this.skipSessionResume = true;
+            }
+        }
         this.stallWatcher = new StallWatcher({
             // Read through this.piConfig on every (re)schedule: a settings
             // persist swaps piConfig but must not respawn the process.
@@ -285,8 +344,49 @@ export class PiAgentService {
             const configChanged = this.spawnedProvider !== this.piConfig.provider
                 || this.spawnedModel !== this.piConfig.model;
             if (backendChanged || configChanged || this.isSessionStale()) {
-                this.shutdown();
+                if (this.busy) {
+                    // 语义 ③（多面板）：另一个面板 persist 的设置不杀这里的在飞
+                    // run —— 变更记在案，进程在下一个 idle 点（setIdle）回收，
+                    // 下一次 spawn 自然带新配置。
+                    this.pendingRespawnOnIdle = true;
+                    this.slog.warn('⏳', 'settings changed mid-run — respawn deferred until the run settles');
+                } else {
+                    this.shutdown();
+                }
             }
+        }
+    }
+
+    /**
+     * The panel owning this service is closing (LLMView.onClose → plugin).
+     * Idle → the process is reclaimed right now (多面板：关面板回收其进程).
+     * Busy → nothing is killed; the in-flight run finishes and setIdle
+     * disposes the process then (语义 3: 关面板不杀在飞 run).
+     */
+    markPanelClosed(): void {
+        this.panelClosed = true;
+        if (!this.busy) {
+            this.shutdown();
+        }
+    }
+
+    /**
+     * The single chokepoint for "this run is over" — every `busy = false`
+     * transition goes through here so panel-close and deferred-respawn land
+     * on a live process exactly once, whatever ended the run (settle,
+     * provider error, abort, process death, command refusal).
+     */
+    private setIdle(): void {
+        this.busy = false;
+        if (this.panelClosed) {
+            this.slog.info('🧹', 'panel closed while busy — disposing process at idle');
+            this.shutdown();
+            return;
+        }
+        if (this.pendingRespawnOnIdle) {
+            this.pendingRespawnOnIdle = false;
+            this.slog.info('🔄', 'applying deferred settings respawn — old process disposed');
+            this.shutdown();
         }
     }
 
@@ -306,7 +406,7 @@ export class PiAgentService {
      */
     async isAvailable(): Promise<boolean> {
         if (!this.piConfig.enabled) {
-            logger.warn('⚠️', `${this.isPrime ? 'Prime Agent' : 'Pi'} mode disabled in settings`);
+            this.slog.warn('⚠️', `${this.isPrime ? 'Prime Agent' : 'Pi'} mode disabled in settings`);
             return false;
         }
 
@@ -314,11 +414,11 @@ export class PiAgentService {
             const binPath = await this.resolvePiPath();
             const exists = fs.existsSync(binPath) || binPath === 'pi' || binPath === 'prime-agent';
             if (!exists) {
-                logger.warn('⚠️', `Agent binary not found: ${binPath}`);
+                this.slog.warn('⚠️', `Agent binary not found: ${binPath}`);
             }
             return exists;
         } catch (e) {
-            logger.error('❌', `Agent availability check failed: ${e}`);
+            this.slog.error('❌', `Agent availability check failed: ${e}`);
             return false;
         }
     }
@@ -405,11 +505,11 @@ export class PiAgentService {
                 const data = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
                 const value = data[field];
                 if (typeof value === 'string' && value.length > 0) {
-                    logger.debug('🔑', `Loaded ${provider} API key from ${candidate}`);
+                    this.slog.debug('🔑', `Loaded ${provider} API key from ${candidate}`);
                     return value;
                 }
             } catch (e) {
-                logger.warn('⚠️', `Failed to read keys.json at ${candidate}: ${e}`);
+                this.slog.warn('⚠️', `Failed to read keys.json at ${candidate}: ${e}`);
             }
         }
         return null;
@@ -464,7 +564,7 @@ export class PiAgentService {
                 if (result[upper] && !result[lower]) result[lower] = result[upper];
             }
         } catch (e) {
-            logger.warn('⚠️', `Failed to scrape proxy from .zshrc: ${e}`);
+            this.slog.warn('⚠️', `Failed to scrape proxy from .zshrc: ${e}`);
         }
         return result;
     }
@@ -496,7 +596,7 @@ export class PiAgentService {
         if (loginEnv) {
             Object.assign(env, loginEnv);
         } else {
-            logger.warn('⚠️', 'Login shell environment unavailable; falling back to Obsidian process env');
+            this.slog.warn('⚠️', 'Login shell environment unavailable; falling back to Obsidian process env');
         }
 
         // 1. Proxy: prefer existing env, fall back to .zshrc scrape
@@ -504,7 +604,7 @@ export class PiAgentService {
             const scraped = this.scrapeProxyFromZshrc();
             Object.assign(env, scraped);
             if (scraped.https_proxy || scraped.HTTPS_PROXY) {
-                logger.debug('🌐', 'Proxy scraped from ~/.zshrc for Pi subprocess');
+                this.slog.debug('🌐', 'Proxy scraped from ~/.zshrc for Pi subprocess');
             }
         }
 
@@ -515,7 +615,7 @@ export class PiAgentService {
             if (key) {
                 env[envVar] = key;
             } else {
-                logger.warn('⚠️', `No API key found for Pi provider "${this.piConfig.provider}" ` +
+                this.slog.warn('⚠️', `No API key found for Pi provider "${this.piConfig.provider}" ` +
                     `(looked in env ${envVar} and llm keys.json). ` +
                     `Pi will fail with "No API key found" unless ~/.pi/agent/auth.json has one.`);
             }
@@ -532,6 +632,16 @@ export class PiAgentService {
      */
     private async ensureProcess(): Promise<void> {
         if (this.process && this.isReady && !this.isSessionStale()) {
+            return;
+        }
+        if (this.process && this.busy) {
+            // Stale (or not-yet-ready) but a run is in flight on THIS process:
+            // 语义 ③ — do not kill it. Serve this request over the live pipe
+            // and respawn at the next idle point (setIdle), same deferral
+            // channel as updateSettings. Without this, doEnsureProcess's
+            // unconditional kill made a 24h-boundary steer (or a "/"
+            // get_commands during a long run) SIGTERM its own run.
+            this.pendingRespawnOnIdle = true;
             return;
         }
         if (this.ensureProcessPromise) {
@@ -565,12 +675,21 @@ export class PiAgentService {
         }
 
         // Prime-agent spawns a NEW empty session file on startup; switch back
-        // to the conversation the user is in. An explicit pending target (from
-        // switchToSession on a dead process) wins; otherwise capture the
-        // pre-spawn newest session ("latest file" after spawn would target
-        // the just-created empty stub).
+        // to the conversation the user is in. Target chain, most authoritative
+        // first: explicit pending (seed / switchToSession on a dead process) →
+        // THIS service's own currentSessionFile (respawn reattaches to its own
+        // conversation) → the pre-spawn newest-session fallback, which is only
+        // sound for a panel that had no conversation of its own yet (a
+        // multi-panel "fresh" panel must NEVER switch into it — under prime
+        // the session dir is global and "newest" is whoever spawned last,
+        // possibly another live panel's session; found by code review of the
+        // multi-panel card, 2026-09-11).
         const preSpawnSessionFile = this.isPrime
-            ? (this.pendingPrimeSessionFile ?? this.resolveLatestSessionFile())
+            ? (this.pendingPrimeSessionFile
+                ?? this.currentSessionFile
+                ?? (this.panelFresh || !this.mayAdoptNewest()
+                    ? null
+                    : this.resolveLatestSessionFile()))
             : null;
 
         const args = [
@@ -621,7 +740,7 @@ export class PiAgentService {
 
         const spawnEnv = await this.buildSpawnEnv();
 
-        logger.info('🚀', `Starting ${this.isPrime ? 'Prime Agent' : 'Pi'} RPC: ${piPath} ${args.join(' ')}`);
+        this.slog.info('🚀', `Starting ${this.isPrime ? 'Prime Agent' : 'Pi'} RPC: ${piPath} ${args.join(' ')}`);
 
         this.process = spawn(piPath, args, {
             stdio: ['pipe', 'pipe', 'pipe'],
@@ -658,13 +777,13 @@ export class PiAgentService {
         proc.stderr?.on('data', (data) => {
             const msg = data.toString().trim();
             if (msg) {
-                logger.warn('⚠️', `Pi stderr: ${msg.substring(0, 200)}`);
+                this.slog.warn('⚠️', `Pi stderr: ${msg.substring(0, 200)}`);
                 stderrTail = (stderrTail + '\n' + msg).slice(-800);
             }
         });
 
         proc.on('error', (err) => {
-            logger.error('❌', `Pi process error: ${err.message}`);
+            this.slog.error('❌', `Pi process error: ${err.message}`);
             // spawn ENOENT (binary missing) is the #1 silent failure — say
             // which command was missing and how to fix it instead of leaking
             // the raw errno.
@@ -675,7 +794,7 @@ export class PiAgentService {
         });
 
         proc.on('exit', (code, signal) => {
-            logger.info('🔚', `Pi process exited: code=${code} signal=${signal}`);
+            this.slog.info('🔚', `Pi process exited: code=${code} signal=${signal}`);
             const err = (code === 0 && !signal)
                 ? new Error(`${this.agentBinary} process exited`)
                 : new Error(`${AGENT_ERROR_PREFIX}${this.agentBinary} 进程异常退出（code=${code}${signal ? ` signal=${signal}` : ''}）`
@@ -693,12 +812,12 @@ export class PiAgentService {
             try {
                 const resp = await this.sendCommand({ type: 'switch_session', sessionPath: preSpawnSessionFile }, 15000);
                 if (resp.data && resp.data.cancelled) {
-                    logger.warn('⚠️', `Prime Agent switch_session cancelled by extension`);
+                    this.slog.warn('⚠️', `Prime Agent switch_session cancelled by extension`);
                 } else {
-                    logger.info('🔗', `Prime Agent resumed session: ${preSpawnSessionFile}`);
+                    this.slog.info('🔗', `Prime Agent resumed session: ${preSpawnSessionFile}`);
                 }
             } catch (e) {
-                logger.warn('⚠️', `Prime Agent switch_session failed: ${e}`);
+                this.slog.warn('⚠️', `Prime Agent switch_session failed: ${e}`);
             }
         }
         this.skipSessionResume = false;
@@ -728,7 +847,7 @@ export class PiAgentService {
                 this.currentSessionFile = d.sessionFile;
             }
         } catch (e) {
-            logger.debug('ℹ️', `get_state sync failed: ${e}`);
+            this.slog.debug('ℹ️', `get_state sync failed: ${e}`);
         }
         if (!this.isPrime && !this.currentSessionId && this.sessionIdForSpawn) {
             this.currentSessionId = this.sessionIdForSpawn;
@@ -785,7 +904,7 @@ export class PiAgentService {
         if (this.isPrime) {
             this.pendingPrimeSessionFile = file;
         }
-        logger.debug('🔗', `Seeded active session ${sessionId} (${path.basename(file)})`);
+        this.slog.debug('🔗', `Seeded active session ${sessionId} (${path.basename(file)})`);
     }
 
     /** Id of the conversation the agent is bound to (null before first spawn). */
@@ -814,7 +933,7 @@ export class PiAgentService {
                 await this.syncActiveSession();
                 return;
             } catch (e) {
-                logger.warn('⚠️', `new_session RPC failed (${e}); detaching to fresh id`);
+                this.slog.warn('⚠️', `new_session RPC failed (${e}); detaching to fresh id`);
                 this.shutdown();
             }
         }
@@ -858,15 +977,22 @@ export class PiAgentService {
         if (this.currentSessionId) return;
         try {
             const dir = this.resolveSessionDir();
+            // Multi-panel guard: adoption exists to learn the id of a session
+            // THIS process lazily created after new_session. In a shared
+            // session dir "newest file" may belong to another live panel, so
+            // only files touched after our spawn are adoptable.
+            const cutoff = this.process ? this.sessionStartTime : 0;
             const latest = fs.readdirSync(dir)
                 .filter(f => f.endsWith('.jsonl'))
+                .filter(f => !cutoff
+                    || (fs.statSync(path.join(dir, f)).mtimeMs) >= cutoff)
                 .sort()
                 .pop();
             if (!latest) return;
             const file = path.join(dir, latest);
             const id = this.readSessionIdFromFile(file);
             if (id) {
-                logger.debug('🔗', `Adopted session id ${id} from ${latest}`);
+                this.slog.debug('🔗', `Adopted session id ${id} from ${latest}`);
                 this.currentSessionId = id;
                 this.currentSessionFile = file;
             }
@@ -889,7 +1015,7 @@ export class PiAgentService {
                 const response = await this.sendCommand({ type: 'get_state' }, 2000);
                 if (response.success) {
                     this.isReady = true;
-                    logger.info('✅', `${this.isPrime ? 'Prime Agent' : 'Pi'} RPC ready`);
+                    this.slog.info('✅', `${this.isPrime ? 'Prime Agent' : 'Pi'} RPC ready`);
                     return;
                 }
             } catch {
@@ -926,7 +1052,7 @@ export class PiAgentService {
      */
     private handleProcessDeath(error: Error, source: ChildProcess): void {
         if (source !== this.process) {
-            logger.debug('🔚', 'Ignoring death of superseded agent process');
+            this.slog.debug('🔚', 'Ignoring death of superseded agent process');
             return;
         }
         this.isReady = false;
@@ -948,7 +1074,7 @@ export class PiAgentService {
             try { r.cleanup?.(); } catch { /* ignore */ }
             r.reject(error);
         }
-        this.busy = false;
+        this.setIdle();
         this.runFinalText = '';
         // The roster died with the process: a stale "live child" would block
         // every future settle in this session.
@@ -987,7 +1113,7 @@ export class PiAgentService {
      */
     shutdown(): void {
         if (this.process) {
-            logger.info('🛑', `Shutting down ${this.isPrime ? 'Prime Agent' : 'Pi'} RPC`);
+            this.slog.info('🛑', `Shutting down ${this.isPrime ? 'Prime Agent' : 'Pi'} RPC`);
             this.process.kill('SIGTERM');
             // Reject this process's outstanding RPCs here rather than leaving
             // them to its 'exit' event: that event is now guarded against
@@ -1135,7 +1261,7 @@ export class PiAgentService {
                         if (selection.length > 4000) ctx.selectionTruncated = true;
                     }
                 } catch (e) {
-                    logger.debug('ℹ️', `Obsidian context gather degraded: ${e}`);
+                    this.slog.debug('ℹ️', `Obsidian context gather degraded: ${e}`);
                 }
             }
 
@@ -1144,9 +1270,9 @@ export class PiAgentService {
                 JSON.stringify(ctx, null, 2),
                 'utf-8'
             );
-            logger.debug('📝', `Pi context written${ctx.activeNote ? ` note=${ctx.activeNote.path}` : ''}${ctx.selection ? ' +selection' : ''}`);
+            this.slog.debug('📝', `Pi context written${ctx.activeNote ? ` note=${ctx.activeNote.path}` : ''}${ctx.selection ? ' +selection' : ''}`);
         } catch (e) {
-            logger.warn('⚠️', `Failed to write obsidian context file: ${e}`);
+            this.slog.warn('⚠️', `Failed to write obsidian context file: ${e}`);
         }
     }
 
@@ -1217,7 +1343,7 @@ export class PiAgentService {
         try {
             event = JSON.parse(line);
         } catch (e) {
-            logger.warn('⚠️', `Failed to parse Pi output: ${line.substring(0, 100)}`);
+            this.slog.warn('⚠️', `Failed to parse Pi output: ${line.substring(0, 100)}`);
             return;
         }
 
@@ -1263,7 +1389,7 @@ export class PiAgentService {
                 break;
 
             case 'tool_execution_start':
-                logger.debug('🔧', `Pi tool start: ${event.toolName}`);
+                this.slog.debug('🔧', `Pi tool start: ${event.toolName}`);
                 this.stallWatcher.arm(typeof event.toolName === 'string' ? event.toolName : 'tool');
                 if (this.currentToolStartCallback) {
                     // Raw pass-through: args/toolCallId come straight off the
@@ -1276,7 +1402,7 @@ export class PiAgentService {
                 break;
 
             case 'tool_execution_end':
-                logger.debug('✅', `Pi tool end: ${event.toolName} isError=${event.isError}`);
+                this.slog.debug('✅', `Pi tool end: ${event.toolName} isError=${event.isError}`);
                 this.stallWatcher.disarm();
                 if (this.currentToolEndCallback) {
                     const resultStr = event.result ? (typeof event.result === 'string' ? event.result : JSON.stringify(event.result)) : undefined;
@@ -1304,7 +1430,7 @@ export class PiAgentService {
                 // callbacks, so there is no live card to paint. Log loudly
                 // instead of streaming into the finalized card.
                 if (this.pendingRequests.length === 0 && !this.primeSettleTimer) {
-                    logger.warn('⚠️', 'orphan agent_start with no pending request (post-settle autonomous run?)');
+                    this.slog.warn('⚠️', 'orphan agent_start with no pending request (post-settle autonomous run?)');
                 }
                 // A real run started: the no-run watchdog's question ("will
                 // this prompt ever start a run?") is answered yes - the
@@ -1340,7 +1466,7 @@ export class PiAgentService {
                         // timer (a timer would race the sparse heartbeats);
                         // trackPrimeChild arms it once the roster drains.
                         this.primeSettleDeferredForChildren = true;
-                        logger.debug('⏱️', `settle-trace defer: ${this.primeChildren.size} live rlm child(ren)`);
+                        this.slog.debug('⏱️', `settle-trace defer: ${this.primeChildren.size} live rlm child(ren)`);
                     } else {
                         this.armPrimeSettle();
                     }
@@ -1385,14 +1511,14 @@ export class PiAgentService {
             }
 
             case 'error':
-                logger.error('❌', `Pi error: ${JSON.stringify(event)}`);
+                this.slog.error('❌', `Pi error: ${JSON.stringify(event)}`);
                 // A run-level error is terminal: any deferred prime settle
                 // must not fire afterwards and resolve nothing.
                 this.cancelPrimeSettle();
                 this.failRun(new Error(event.errorMessage || 'Pi error'));
                 // Same terminal-busy rationale as failRunFromError (no
                 // follow-up run; queued requests were already rejected).
-                this.busy = false;
+                this.setIdle();
                 break;
 
             case 'extension_ui_request': {
@@ -1410,13 +1536,13 @@ export class PiAgentService {
                 const dialogMethods = ['select', 'confirm', 'input', 'editor'];
                 if (dialogMethods.includes(method)) {
                     this.handleDialogRequest(event as any).catch((e) => {
-                        logger.error('❌', `Dialog handler failed for ${method}: ${e}`);
+                        this.slog.error('❌', `Dialog handler failed for ${method}: ${e}`);
                     });
                 } else if (method === 'notify') {
                     if (this.currentNotifyCallback) {
                         this.currentNotifyCallback(event as unknown as ExtensionUIDialogRequest);
                     } else {
-                        logger.info('📣', `Pi ext: ${event.message}`);
+                        this.slog.info('📣', `Pi ext: ${event.message}`);
                     }
                 } else if (method === 'setWidget') {
                     if (this.onWidgetUpdate && typeof event.widgetKey === 'string') {
@@ -1428,7 +1554,7 @@ export class PiAgentService {
                         // own widget (its work failed) is indistinguishable from
                         // one that never ran. Log both so "the card never showed"
                         // can be attributed from the console.
-                        logger.debug('🧩', `Widget ${lines === null ? 'cleared' : 'set'}: key=${event.widgetKey}`
+                        this.slog.debug('🧩', `Widget ${lines === null ? 'cleared' : 'set'}: key=${event.widgetKey}`
                             + (lines ? ` lines=${lines.length} head=${JSON.stringify(lines[0]?.slice(0, 60) ?? '')}` : ''));
                         this.onWidgetUpdate(event.widgetKey, lines, event.widgetPlacement);
                     }
@@ -1444,15 +1570,15 @@ export class PiAgentService {
                 } else if (method === 'setTitle') {
                     // Terminal-window-title semantics; no meaningful Obsidian
                     // mapping — deliberately not bridged (documented).
-                    logger.debug('ℹ️', `Pi ext setTitle ignored: ${event.title}`);
+                    this.slog.debug('ℹ️', `Pi ext setTitle ignored: ${event.title}`);
                 } else {
-                    logger.debug('ℹ️', `Pi ext UI fire-and-forget: method=${method}`);
+                    this.slog.debug('ℹ️', `Pi ext UI fire-and-forget: method=${method}`);
                 }
                 break;
             }
 
             case 'extension_error':
-                logger.error('❌', `Pi extension error in ${event.event}: ${event.error} (${event.extensionPath})`);
+                this.slog.error('❌', `Pi extension error in ${event.event}: ${event.error} (${event.extensionPath})`);
                 break;
         }
     }
@@ -1491,7 +1617,7 @@ export class PiAgentService {
         const method = event.method as string;
 
         if (!this.currentDialogCallback) {
-            logger.warn('⚠️', `Dialog request ${method} but no handler registered; cancelling`);
+            this.slog.warn('⚠️', `Dialog request ${method} but no handler registered; cancelling`);
             this.sendUIResponse(id, { cancelled: true });
             return;
         }
@@ -1510,7 +1636,7 @@ export class PiAgentService {
             const response = await this.currentDialogCallback(request);
             this.sendUIResponse(id, response);
         } catch (e) {
-            logger.error('❌', `Dialog ${method} threw: ${e}`);
+            this.slog.error('❌', `Dialog ${method} threw: ${e}`);
             this.sendUIResponse(id, { cancelled: true });
         }
     }
@@ -1520,18 +1646,18 @@ export class PiAgentService {
      */
     private sendUIResponse(id: string, response: ExtensionUIDialogResponse): void {
         if (!this.process?.stdin?.writable) {
-            logger.warn('⚠️', `Cannot send UI response: Pi stdin closed (id=${id})`);
+            this.slog.warn('⚠️', `Cannot send UI response: Pi stdin closed (id=${id})`);
             return;
         }
         const line = JSON.stringify({ type: 'extension_ui_response', id, ...response });
         try {
             this.process.stdin.write(line + '\n', (err?: Error | null) => {
-                if (err) logger.warn('⚠️', `UI response write failed (id=${id}): ${err}`);
+                if (err) this.slog.warn('⚠️', `UI response write failed (id=${id}): ${err}`);
             });
         } catch (e) {
-            logger.warn('⚠️', `UI response write threw (id=${id}): ${e}`);
+            this.slog.warn('⚠️', `UI response write threw (id=${id}): ${e}`);
         }
-        logger.debug('↩️', `UI response sent: id=${id} method=${response.value !== undefined ? 'value' : response.confirmed !== undefined ? 'confirmed' : 'cancelled'}`);
+        this.slog.debug('↩️', `UI response sent: id=${id} method=${response.value !== undefined ? 'value' : response.confirmed !== undefined ? 'confirmed' : 'cancelled'}`);
     }
 
     /**
@@ -1571,7 +1697,7 @@ export class PiAgentService {
      * empty assistant reply is a silent failure (surface the cause instead).
      */
     private failRunFromError(runError: string): void {
-        logger.error('❌', `Pi agent run failed: ${runError.substring(0, 200)}`);
+        this.slog.error('❌', `Pi agent run failed: ${runError.substring(0, 200)}`);
         // Session-full errors (OpenCode 800-message cap) get an actionable
         // hint so the user knows the 🧹 button is the way out, not a retry.
         const isSessionFull = /chat_history_too_large|message_limit|payload_too_large/i.test(runError);
@@ -1583,7 +1709,7 @@ export class PiAgentService {
         // abort, where queued messages survive). Without this the service
         // stays busy and the next prompt is misrouted to steer/rejected —
         // the retry button would look dead.
-        this.busy = false;
+        this.setIdle();
     }
 
     /**
@@ -1598,12 +1724,12 @@ export class PiAgentService {
         this.primeSettleArmedAt = Date.now();
         this.primeSettleTimer = setTimeout(() => {
             this.primeSettleTimer = null;
-            logger.debug('⏱️', `settle-trace fire lateBy=${Date.now() - this.primeSettleArmedAt - PRIME_SETTLE_GRACE_MS} pending=${this.pendingRequests.length}`);
+            this.slog.debug('⏱️', `settle-trace fire lateBy=${Date.now() - this.primeSettleArmedAt - PRIME_SETTLE_GRACE_MS} pending=${this.pendingRequests.length}`);
             if (this.primeLastRunError && !this.primeLastRunText) {
                 this.failRunFromError(this.primeLastRunError);
                 // Terminal for prime: no settled event will follow, so the
                 // run is over even though failRun leaves busy untouched.
-                this.busy = false;
+                this.setIdle();
                 this.runFinalText = '';
                 this.primeLastRunText = '';
                 this.primeLastRunError = null;
@@ -1670,7 +1796,7 @@ export class PiAgentService {
             || event.type === 'auto_retry_start' || event.type === 'auto_retry_end') {
             try { extra = ` payload=${JSON.stringify(event).slice(0, 300)}`; } catch { /* ignore */ }
         }
-        logger.debug('⏱️', `settle-trace ev=${event.type} Δend=${dEnd} Δack=${dAck} pending=${this.pendingRequests.length} timer=${timer}${extra}`);
+        this.slog.debug('⏱️', `settle-trace ev=${event.type} Δend=${dEnd} Δack=${dAck} pending=${this.pendingRequests.length} timer=${timer}${extra}`);
     }
 
     /**
@@ -1688,7 +1814,7 @@ export class PiAgentService {
             if (!this.busy || !this.pendingRequests.length) return;
             // Only fire for the run-starter request: a queued steer/followUp
             // rides on the original run and must not resolve early.
-            logger.info('ℹ️', 'Prompt handled without an agent run (extension command) - settling immediately');
+            this.slog.info('ℹ️', 'Prompt handled without an agent run (extension command) - settling immediately');
             this.settleRun();
             if (this.currentSettledCallback) {
                 this.currentSettledCallback();
@@ -1723,7 +1849,7 @@ export class PiAgentService {
         this.currentNotifyCallback = undefined;
         const text = this.runFinalText || this.accumulatedText || '';
         const reqs = this.pendingRequests.splice(0);
-        this.busy = false;
+        this.setIdle();
         this.runFinalText = '';
         this.accumulatedText = '';
         this.primeLastRunText = '';
@@ -1824,7 +1950,7 @@ export class PiAgentService {
             const qc = response.data?.sessionActions?.queuedCount;
             if (typeof qc === 'number' && qc > 0) queuedCount = qc;
         } catch (e) {
-            logger.debug('ℹ️', `stall check get_state failed: ${e}`);
+            this.slog.debug('ℹ️', `stall check get_state failed: ${e}`);
         }
         if (queuedCount === null) {
             const mirrored = this.queueState.steering.length + this.queueState.followUp.length;
@@ -1891,7 +2017,7 @@ export class PiAgentService {
                     source: c.source === 'prompt' || c.source === 'skill' ? c.source : 'extension',
                 }));
         } catch (e) {
-            logger.warn('⚠️', `get_commands failed: ${e}`);
+            this.slog.warn('⚠️', `get_commands failed: ${e}`);
             return [];
         }
     }
@@ -1924,7 +2050,7 @@ export class PiAgentService {
             // problems, and only the caller can tell the user which one it is
             // ("模型目录为空" for the former, the actionable spawn/connect
             // guidance for the latter). Its sole caller catches this.
-            logger.warn('⚠️', `get_available_models failed: ${e}`);
+            this.slog.warn('⚠️', `get_available_models failed: ${e}`);
             throw e instanceof Error ? e : new Error(String(e));
         }
     }
@@ -1942,7 +2068,7 @@ export class PiAgentService {
         if (!response.success) {
             throw new Error(response.error || 'set_model failed');
         }
-        logger.info('🔄', `Agent model switched: ${provider}/${modelId}`);
+        this.slog.info('🔄', `Agent model switched: ${provider}/${modelId}`);
     }
 
     /** Thinking/effort tiers the current model accepts (off-only for non-reasoning models). */
@@ -1958,7 +2084,7 @@ export class PiAgentService {
                 typeof l === 'string' &&
                 ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(l));
         } catch (e) {
-            logger.warn('⚠️', `get_available_thinking_levels failed: ${e}`);
+            this.slog.warn('⚠️', `get_available_thinking_levels failed: ${e}`);
             return ['off'];
         }
     }
@@ -2052,7 +2178,7 @@ export class PiAgentService {
                         const idx = this.pendingRequests.indexOf(entry);
                         if (idx >= 0) this.pendingRequests.splice(idx, 1);
                         if (!wasBusy && this.pendingRequests.length === 0) {
-                            this.busy = false;
+                            this.setIdle();
                             this.cancelNoRunWatchdog();
                         }
                         entry.reject(new Error(response.error || `${reqType} command failed`));
@@ -2065,7 +2191,7 @@ export class PiAgentService {
                     const idx = this.pendingRequests.indexOf(entry);
                     if (idx >= 0) this.pendingRequests.splice(idx, 1);
                     if (!wasBusy && this.pendingRequests.length === 0) {
-                        this.busy = false;
+                        this.setIdle();
                         this.cancelNoRunWatchdog();
                     }
                     entry.reject(e instanceof Error ? e : new Error(String(e)));
@@ -2098,11 +2224,11 @@ export class PiAgentService {
                 this.currentSessionId = null;
                 this.currentSessionFile = null;
                 await this.syncActiveSession();
-                logger.info('🧹', `${this.isPrime ? 'Prime Agent' : 'Pi'} session reset via RPC`);
+                this.slog.info('🧹', `${this.isPrime ? 'Prime Agent' : 'Pi'} session reset via RPC`);
                 this.accumulatedText = '';
                 return;
             } catch (e) {
-                logger.warn('⚠️', `new_session RPC failed (${e}); forcing respawn with fresh id`);
+                this.slog.warn('⚠️', `new_session RPC failed (${e}); forcing respawn with fresh id`);
                 this.shutdown();
             }
         }
@@ -2117,6 +2243,6 @@ export class PiAgentService {
         }
         await this.ensureProcess();
         this.accumulatedText = '';
-        logger.info('🧹', `${this.isPrime ? 'Prime Agent' : 'Pi'} session reset via fresh spawn`);
+        this.slog.info('🧹', `${this.isPrime ? 'Prime Agent' : 'Pi'} session reset via fresh spawn`);
     }
 }

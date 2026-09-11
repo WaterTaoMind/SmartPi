@@ -5,12 +5,25 @@ import { PiAgentService } from './PiAgentService';
 /**
  * SmartPi is Pi-only: LLMService is a thin wrapper over the Pi coding agent RPC.
  * There is no other processing mode.
+ *
+ * One instance per SmartPi panel (multi-panel): each owns exactly one agent
+ * process and its own UI handler slots, so panels never share a session.
  */
 export class LLMService {
     private piAgentService: PiAgentService;
 
-    constructor(private settings: LLMPluginSettings, private app: App) {
-        this.piAgentService = new PiAgentService(settings, app);
+    constructor(private settings: LLMPluginSettings, private app: App,
+        panelOpts: { tag?: string; fresh?: boolean; mayAdoptNewest?: () => boolean } = {}) {
+        this.piAgentService = new PiAgentService(settings, app, panelOpts);
+    }
+
+    /**
+     * The panel hosting this service is closing. Idle → process reclaimed
+     * now; busy → the in-flight run finishes first, then the process is
+     * disposed (PiAgentService.setIdle owns that transition).
+     */
+    markPanelClosed(): void {
+        this.piAgentService.markPanelClosed();
     }
 
     updateSettings(settings: LLMPluginSettings): void {

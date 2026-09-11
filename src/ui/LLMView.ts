@@ -33,6 +33,10 @@ import * as fs from 'fs';
 export class LLMView extends ItemView {
     private plugin: LLMPlugin;
     private llmService: LLMService;
+    /** Panel id from the plugin registry ('p1', 'p2', ...) — 日志/状态行归因. */
+    public panelId = '';
+    /** This panel owns restart restoration (语义 4 — only ever one such). */
+    private panelRestored = false;
     private chatHistory: ChatHistory;
     private inputArea: InputArea;
     private conversationPanel: ConversationPanel;
@@ -48,6 +52,8 @@ export class LLMView extends ItemView {
     /** Monotonic run id: late deltas/stall ticks from an old run never touch the new card. */
     private runSeq = 0;
     private activeRunId = 0;
+    /** Conversation name captured at run start — notification attribution. */
+    private activeRunLabel = '';
     /** Interval that flips the run card off "正在连接 agent…" once it is up. */
     private connectingPoll?: number;
     /** Guards startNewSession against re-entry (＋ is no longer modal-gated). */
@@ -56,7 +62,18 @@ export class LLMView extends ItemView {
     constructor(leaf: WorkspaceLeaf, plugin: LLMPlugin) {
         super(leaf);
         this.plugin = plugin;
-        this.llmService = plugin.getLLMService();
+        // Multi-panel: this view gets its OWN service (and later its own agent
+        // process). The plugin registry is the single owner of which panel is
+        // restored vs fresh — see LLMPlugin.registerPanel.
+        const panel = plugin.registerPanel(this);
+        this.llmService = panel.service;
+        this.panelId = panel.id;
+        this.panelRestored = panel.restored;
+    }
+
+    /** Short attribution tag for status lines / notices, e.g. `[p2]`. */
+    private statusTag(): string {
+        return `[${this.panelId}]`;
     }
 
     getViewType(): string {
@@ -76,6 +93,12 @@ export class LLMView extends ItemView {
         this.conversationPanel?.hide();
         this.inputArea?.destroy(); // body-level slash popup
         this.invalidateRun();
+        // 语义 3: never kill an in-flight run from here — the registry hands
+        // the panel's process to PiAgentService.setIdle, which reclaims it the
+        // moment the run lands (idle → immediately). The run's promise keeps
+        // executing in this detached view, so completion still notifies —
+        // with the conversation name (conversationLabel).
+        this.plugin.closePanel(this.panelId);
     }
 
     /**
@@ -122,9 +145,14 @@ export class LLMView extends ItemView {
         // Restore the ACTIVE conversation (switch_session history, seeded
         // last-active, or newest file as before) - never just "newest on
         // disk", which is wrong once the user can switch conversations.
+        // 语义 1 (multi-panel): a NON-restored panel has no bound session and
+        // must start BLANK — replaying "newest on disk" would copy whatever
+        // conversation another panel is actively running.
         const cfg = this.plugin.settings.piModeConfig;
         const file = this.llmService.getActiveSessionFile()
-            ?? SessionIndex.latestFile(cfg, this.vaultPath());
+            ?? (this.panelRestored && this.plugin.mayAdoptNewestSession()
+                ? SessionIndex.latestFile(cfg, this.vaultPath())
+                : null);
         this.replaySessionFile(file);
         // Reopening the app must not amnesiate the output list either — but
         // the bar lives OUTSIDE the scroller, so it is painted after the
@@ -195,13 +223,20 @@ export class LLMView extends ItemView {
         // Refresh ticks only update the elapsed-minutes line. Never aborts —
         // the stop button stays the human's decision.
         this.llmService.setStallHandler((info: StallWarningInfo) => {
-            // Stale tick from a previous run (clear/switch/new session since
-            // it armed): the card is gone or rebound — drop it.
-            if (!this.runCardEl || !this.runCardEl.isConnected) return;
-            this.chatHistory.updateRunStatus(this.runCardEl, info.message);
+            // The CARD update needs a live card (a stale tick from a
+            // superseded run must not paint a rebound card) — but the ALERTS
+            // must not: a panel closed mid-run still owns a running agent, and
+            // completion/dialog alerts already fire detached. Gating the stall
+            // alert on the card made it the one notification that silently
+            // evaporated when the tab was closed (code review 2026-09-11).
+            if (this.runCardEl && this.runCardEl.isConnected) {
+                this.chatHistory.updateRunStatus(this.runCardEl, this.stallText(info));
+            }
             if (info.first) {
-                new Notice(info.message, 15000);
-                this.showOsNotification('SmartPi 工具疑似卡死', info.message);
+                // 语义 3/验收④: stall alerts carry panel + conversation name
+                // so concurrent runs are distinguishable from across the room.
+                new Notice(this.stallText(info), 15000);
+                this.showOsNotification('SmartPi 工具疑似卡死', this.stallText(info));
             }
         });
 
@@ -213,7 +248,8 @@ export class LLMView extends ItemView {
             this.chatHistory.upsertExtWidget(key, lines);
         });
         this.llmService.setStatusHandler((key, text) => {
-            this.inputArea.setExtStatus(key, text);
+            // 状态行带面板标识（[pN]）：并发时扩展 setStatus 要能一眼归因。
+            this.inputArea.setExtStatus(key, text === null ? null : `${this.statusTag()} ${text}`);
         });
         this.llmService.setEditorTextHandler((text) => {
             this.inputArea.setPromptValue(text);
@@ -389,10 +425,50 @@ private buildConversationEntries(): SessionEntry[] {
     );
 }
 
-/** Session id used for highlighting: live agent binding, else persisted last-active. */
+/**
+ * Session id used for highlighting: this panel's live agent binding, else
+ * (restored panel only) the persisted last-active. The fallback is gated on
+ * panelRestored because lastActive is a GLOBAL pointer — an unbound second
+ * panel must not highlight (or act as) the first panel's conversation.
+ */
 private activeSessionIdForHighlight(): string | null {
     return this.llmService.getActiveSessionId()
-        ?? this.plugin.sessionStore.getLastActive(this.backend());
+        ?? (this.panelRestored ? this.plugin.sessionStore.getLastActive(this.backend()) : null);
+}
+
+/**
+ * Human-distinguishable conversation name for notifications (语义 3): custom
+ * title → auto title (first user message) → short session id → 「新对话」.
+ */
+private conversationLabel(): string {
+    const id = this.llmService.getActiveSessionId();
+    if (!id) return '新对话';
+    const custom = this.plugin.sessionStore.getMeta(id).title?.trim();
+    if (custom) return custom;
+    const entry = this.buildConversationEntries().find((e) => e.sessionId === id);
+    if (entry && entry.hasUserMessage && entry.title && entry.title !== '未命名对话') {
+        return entry.title;
+    }
+    // Short id fallback — strip the plugin-side 'obsidian-' prefix so two
+    // fresh panels never share a visible prefix.
+    const short = id.replace(/^obsidian-/, '').slice(-8);
+    return short || id.slice(0, 8);
+}
+
+/**
+ * Attribution prefix for run-scoped alerts: `[p2]「会话名」`. Built from the
+ * label captured when the run started (activeRunLabel), so per-minute stall
+ * refresh ticks never re-scan session heads.
+ */
+private runAttribution(): string {
+    return `${this.statusTag()}「${this.activeRunLabel}」`;
+}
+
+/**
+ * Stall warning text with attribution (语义 ④: stall 通知含会话名).
+ */
+private stallText(info: StallWarningInfo): string {
+    return `${this.runAttribution()} ${info.message}`;
 }
 
 /**
@@ -483,7 +559,7 @@ public async openModelPicker(): Promise<void> {
         connecting.hide();
         // Reaching here means spawn/RPC failed, not that the catalog is
         // empty — say which, with the actionable guidance.
-        new Notice('获取模型列表失败：' + friendlyAgentError(e, this.backend(), this.modelLabel()));
+        new Notice(`SmartPi ${this.statusTag()} 获取模型列表失败：` + friendlyAgentError(e, this.backend(), this.modelLabel()));
         return;
     }
     connecting.hide();
@@ -688,6 +764,10 @@ private deleteConversation(entry: SessionEntry): void {
         // session raced a stream event) compare against activeRunId and drop.
         const runId = ++this.runSeq;
         this.activeRunId = runId;
+        // Snapshot the conversation name for this run's alerts (completion /
+        // stall / decision point) — 语义 3: notifications from parallel panels
+        // must be tellable apart, even after this panel's tab is closed.
+        this.activeRunLabel = this.conversationLabel();
         const isCurrent = () => this.activeRunId === runId && !!streamingEl?.isConnected;
         try {
             this.currentAbortController = new AbortController();
@@ -730,7 +810,7 @@ private deleteConversation(entry: SessionEntry): void {
                 // start can take minutes, and a frozen "正在连接 agent…" for
                 // the whole run is the very opacity this is meant to fix.
                 const up = this.llmService.isAgentUp();
-                this.chatHistory.updateRunStatus(streamingEl, up ? '正在思考…' : '正在连接 agent…');
+                this.chatHistory.updateRunStatus(streamingEl, `${this.statusTag()} ${up ? '正在思考…' : '正在连接 agent…'}`);
                 if (!up) {
                     this.connectingPoll = window.setInterval(() => {
                         if (runId !== this.activeRunId) { this.stopConnectingPoll(); return; }
@@ -738,7 +818,7 @@ private deleteConversation(entry: SessionEntry): void {
                         this.stopConnectingPoll();
                         // Only if no run event has taken over the line yet.
                         if (!streamedOnce && toolCount === 0 && streamingEl?.isConnected) {
-                            this.chatHistory.updateRunStatus(streamingEl, '正在思考…');
+                            this.chatHistory.updateRunStatus(streamingEl, `${this.statusTag()} 正在思考…`);
                         }
                     }, 500);
                 }
@@ -754,7 +834,7 @@ private deleteConversation(entry: SessionEntry): void {
                     if (concise) {
                         if (!streamedOnce) {
                             streamedOnce = true;
-                            this.chatHistory.updateRunStatus(streamingEl!, '✍ 正在生成回复…');
+                            this.chatHistory.updateRunStatus(streamingEl!, `${this.statusTag()} ✍ 正在生成回复…`);
                         }
                     } else {
                         this.chatHistory.appendToProgressMessage(streamingEl!, chunk);
@@ -768,7 +848,7 @@ private deleteConversation(entry: SessionEntry): void {
                     const label = toolLabel(toolName, args);
                     if (concise) {
                         toolCount++;
-                        this.chatHistory.updateRunStatus(streamingEl!, `⚙ ${label} · 第 ${toolCount} 步…`);
+                        this.chatHistory.updateRunStatus(streamingEl!, `${this.statusTag()} ⚙ ${label} · 第 ${toolCount} 步…`);
                     } else {
                         if (toolCallId) toolLabels.set(toolCallId, label);
                         this.chatHistory.appendToolCall(streamingEl!, label, false);
@@ -816,7 +896,14 @@ private deleteConversation(entry: SessionEntry): void {
             // is finalized and any extension widget (final-summary's card) has
             // been set. Notifying earlier (onSettled / extension hook) claimed
             // "finished" while the UI still showed "working" (2026-08-18).
-            this.showOsNotification('SmartPi', 'Agent finished — ready for review');
+            // 语义 3/④: the name makes parallel panels tellable apart — and
+            // fires even when this panel's tab was closed mid-run (run code
+            // keeps executing detached; only the process gets reaped at idle).
+            // Fresh label here (not activeRunLabel): for the FIRST run of a
+            // conversation the auto title only exists now.
+            this.showOsNotification(
+                'SmartPi',
+                `${this.statusTag()}「${this.conversationLabel()}」 Agent finished — ready for review`);
 
             // Run completed in this conversation → persist it as the one the
             // user is in (restart resume + list highlighting).
@@ -859,8 +946,8 @@ private deleteConversation(entry: SessionEntry): void {
                 this.inputArea.showCancelled();
                 new Notice('Request cancelled');
             } else {
-                console.error('SmartPi request failed:', error);
-                new Notice('SmartPi request failed: ' + friendlyAgentError(error, this.backend(), this.modelLabel()));
+                console.error(`SmartPi ${this.statusTag()} request failed:`, error);
+                new Notice(`SmartPi ${this.statusTag()} request failed: ` + friendlyAgentError(error, this.backend(), this.modelLabel()));
             }
         } finally {
             // Stop collecting the moment this run is done/cancelled/superseded;
@@ -902,6 +989,11 @@ private deleteConversation(entry: SessionEntry): void {
                 this.activeRunId = 0;
                 this.runCardEl = null;
             }
+            // 语义 3 tail: if this panel's tab was closed while the run was in
+            // flight, the run just landed (resolve OR reject — this finally is
+            // the single teardown) so the registry entry can go with it. The
+            // process itself was already disposed by PiAgentService.setIdle.
+            this.plugin.reapDetachedPanel(this.panelId);
         }
     }
 
@@ -967,7 +1059,9 @@ private deleteConversation(entry: SessionEntry): void {
     }
 
 private async handleDialogRequest(req: any): Promise<any> {
-        this.showOsNotification('SmartPi needs you', `${req.method}: ${req.title || 'decision required'}`);
+        // 语义 ④: decision-point alerts name the conversation too — with two
+        // panels running, "needs you" without a name is a coin flip.
+        this.showOsNotification('SmartPi needs you', `${this.runAttribution()} ${req.method}: ${req.title || 'decision required'}`);
         const { promise } = this.chatHistory.addInteractionCard(req);
         return promise;
     }
@@ -1082,7 +1176,12 @@ private async handleDialogRequest(req: any): Promise<any> {
             const Notification = w.require?.('electron')?.remote?.Notification;
             if (Notification) {
                 const n = new Notification({ title, body, timeoutType: 'default' });
-                n.on('click', () => { this.app.workspace.getLeaf().setViewState({ type: 'llm-view' }); });
+                // Jump back via the plugin's single activation entry (语义 2).
+                // The old one-liner here (getLeaf().setViewState) hijacked the
+                // MAIN editor leaf into a brand-new panel instead of revealing
+                // an existing tab — a second, divergent "activate SmartPi"
+                // implementation, killed at the review of the multi-panel card.
+                n.on('click', () => { void this.plugin.activateView(); });
                 n.show();
                 return;
             }
@@ -1134,7 +1233,7 @@ private async handleDialogRequest(req: any): Promise<any> {
             this.conversationPanel.refresh();
             new Notice('🧹 新对话已开始（旧对话保留在对话列表）');
         } catch (e) {
-            new Notice('新对话启动失败：' + friendlyAgentError(e, this.backend(), this.modelLabel()));
+            new Notice(`SmartPi ${this.statusTag()} 新对话启动失败：` + friendlyAgentError(e, this.backend(), this.modelLabel()));
         } finally {
             connecting.hide();
             this.newSessionInFlight = false;

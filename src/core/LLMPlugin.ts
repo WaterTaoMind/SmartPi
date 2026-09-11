@@ -1,37 +1,55 @@
-import { Plugin } from 'obsidian';
+import { Plugin, WorkspaceLeaf } from 'obsidian';
 import { LLMPluginSettings, DEFAULT_SETTINGS } from './types';
 import { LLMView } from '../ui/LLMView';
 import { LLMSettingTab } from '../ui/SettingsTab';
 import { StyleManager } from '../ui/styles/StyleManager';
 import { LLMService } from '../services/LLMService';
 import { SessionStore } from '../sessions/SessionStore';
+import { SessionIndex } from '../sessions/SessionIndex';
 import { configureLogger } from '../utils/smartLogger';
+
+/** One SmartPi panel = one native right-sidebar tab = one agent process. */
+export interface SmartPiPanel {
+    /** Short panel id ('p1', 'p2', ...) used in logs and status lines. */
+    id: string;
+    service: LLMService;
+    /** null once the tab was closed while a run was in flight (detached). */
+    view: LLMView | null;
+    /** The at-most-one panel that owns restart restoration (registerPanel). */
+    restored: boolean;
+}
 
 /**
  * SmartPi — Pi-only Obsidian plugin.
  * Fork of the LLM integration plugin, reduced to the single Pi mode.
+ *
+ * Multi-panel: the plugin registers one panel per `llm-view` tab (right
+ * sidebar, Obsidian-native tab stack — no bespoke tab UI). Each panel owns a
+ * private LLMService → its own agent process → its own conversation. This
+ * class is the single owner of the panel lifecycle semantics:
+ * - 语义 1 新面板空白启动：registerPanel gives every panel after the first a
+ *   `fresh` service (own session id, never adopts another panel's jsonl) and
+ *   the view replays history only for the restored panel.
+ * - 语义 2 命令作用于激活面板：activePanelView() — the visible tab among
+ *   llm-view leaves, else the first.
+ * - 语义 3 关面板不杀在飞 run：closePanel() → service.markPanelClosed();
+ *   the process is disposed when the run goes idle (PiAgentService.setIdle).
+ * - 语义 4 重启只恢复一个：at most one live panel holds the restore slot
+ *   (registerPanel) — on launch that's the first tab; later panels start blank.
  */
 export class LLMPlugin extends Plugin {
     settings: LLMPluginSettings;
-    llmService: LLMService;
     sessionStore: SessionStore;
     private styleManager: StyleManager;
+
+    private panels = new Map<string, SmartPiPanel>();
+    private panelSeq = 0;
 
     async onload() {
         await this.loadSettings();
 
         this.styleManager = new StyleManager();
-        this.llmService = new LLMService(this.settings, this.app);
         this.sessionStore = new SessionStore(this);
-
-        // Reattach to the conversation the user was in (per backend), so a
-        // restart continues it instead of whichever jsonl is newest on disk.
-        const lastActive = this.sessionStore.getLastActive(
-            this.settings.piModeConfig.agentBackend || 'pi'
-        );
-        if (lastActive) {
-            this.llmService.seedSessionId(lastActive);
-        }
 
         this.addSettingTab(new LLMSettingTab(this.app, this));
         this.registerView('llm-view', (leaf) => new LLMView(leaf, this));
@@ -40,6 +58,11 @@ export class LLMPlugin extends Plugin {
             id: 'open-smartpi',
             name: 'Open SmartPi',
             callback: () => this.activateView(),
+        });
+        this.addCommand({
+            id: 'new-panel',
+            name: 'SmartPi: 新面板（多任务并行）',
+            callback: () => { void this.openNewPanel(); },
         });
         this.addCommand({
             id: 'open-conversation',
@@ -64,16 +87,13 @@ export class LLMPlugin extends Plugin {
             id: 'new-session',
             name: 'SmartPi: New session (clear conversation context)',
             callback: () => {
-                const leaf = this.app.workspace.getLeavesOfType('llm-view')[0];
-                const view = leaf?.view;
-                if (view instanceof LLMView) {
+                // 语义 2: the ACTIVE panel, not "the first leaf".
+                const view = this.activePanelView();
+                if (view) {
                     view.startNewSession();
                 } else {
                     // Panel not open: reveal it first so the reset has context.
-                    this.activateView().then(() => {
-                        const v = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
-                        if (v instanceof LLMView) v.startNewSession();
-                    });
+                    this.activateView().then(() => this.activePanelView()?.startNewSession());
                 }
             },
         });
@@ -88,7 +108,12 @@ export class LLMPlugin extends Plugin {
     }
 
     async onunload() {
-        this.llmService.shutdown();
+        // Plugin unload (Obsidian quit / plugin disable): unlike closing a
+        // single panel this is terminal — recycle every panel's process,
+        // including detached ones still finishing runs (shutdown kills
+        // unconditionally; markPanelClosed would defer to idle).
+        this.panels.forEach((p) => p.service.shutdown());
+        this.panels.clear();
         this.styleManager.removeStyles();
     }
 
@@ -115,7 +140,14 @@ export class LLMPlugin extends Plugin {
 
     async saveSettings() {
         await this.saveData(this.settings);
-        this.llmService.updateSettings(this.settings);
+        // Broadcast to every panel's service. Per-instance the service compares
+        // against its OWN spawn snapshot (spawnedBackend/spawnedProvider/
+        // spawnedModel) — never against a value read out of the just-mutated
+        // settings object (lesson from 2f5e435, which multi-instance broadcast
+        // would otherwise hit N times over). Busy panels defer the respawn to
+        // idle (PiAgentService.updateSettings), so a persist from panel B can
+        // never kill panel A's in-flight run.
+        this.panels.forEach((p) => p.service.updateSettings(this.settings));
         // Live-apply UI prefs (font scale) to any open chat view - no reload.
         this.app.workspace.getLeavesOfType('llm-view').forEach((leaf) => {
             const view = leaf.view;
@@ -125,52 +157,198 @@ export class LLMPlugin extends Plugin {
         });
     }
 
-    public getLLMService(): LLMService {
-        return this.llmService;
+    // ------------------------------------------------------------------
+    // Panel registry (the single home of 语义 1/3/4)
+    // ------------------------------------------------------------------
+
+    /**
+     * Called from the LLMView constructor — before onOpen, so the view can
+     * read its identity while building the UI.
+     *
+     * 语义 4（重启只恢复一个）: AT MOST one existing panel ever owns the
+     * restore slot — on launch that is the first view restored from the
+     * layout, so the other tabs start blank instead of piling onto one
+     * conversation. A panel that is not restored gets a `fresh` service: its
+     * own brand-new session id, never the newest jsonl on disk (that file
+     * belongs to another live panel — two agents on one session is exactly
+     * what the daemon refuses, `already active in <workerId>`).
+     *
+     * The slot is held, not burned: after the restored panel is reaped, a
+     * later reopen restores again (单面板回归：关闭再打开仍回到原对话) — but
+     * never onto a conversation another live panel currently holds.
+     */
+    private vaultPath(): string {
+        const adapter: any = this.app.vault.adapter;
+        return adapter?.basePath ?? '';
+    }
+
+    registerPanel(view: LLMView): SmartPiPanel {
+        const id = `p${++this.panelSeq}`;
+        const lastActive = this.sessionStore.getLastActive(
+            this.settings.piModeConfig.agentBackend || 'pi'
+        );
+        // The legacy "newest jsonl on disk" fallback (restored panel with no
+        // seedable lastActive) is only safe when this is the sole panel —
+        // otherwise "newest" may be another live panel's conversation, and
+        // two agents on one session is precisely what the daemon refuses.
+        // (code review of the multi-panel card, 2026-09-11)
+        const seedFileExists = !!lastActive && !!SessionIndex.findFileForSession(
+            this.settings.piModeConfig, this.vaultPath(), lastActive
+        );
+        const othersLive = [...this.panels.values()].some((p) => p.view || p.service.isBusy());
+        const slotTaken = [...this.panels.values()].some((p) => p.restored);
+        const heldByLivePanel = !!lastActive
+            && [...this.panels.values()].some((p) => p.service.getActiveSessionId() === lastActive);
+        const restored = !slotTaken && !heldByLivePanel
+            && (othersLive ? seedFileExists : true);
+        const service = new LLMService(this.settings, this.app, {
+            tag: id,
+            fresh: !restored,
+            // Ask the registry at spawn time (see mayAdoptNewestSession).
+            mayAdoptNewest: () => this.mayAdoptNewestSession(),
+        });
+        const panel: SmartPiPanel = { id, service, view, restored };
+        if (restored && lastActive) {
+            // Reattach to the conversation the user was in (per backend), so a
+            // restart continues it instead of whichever jsonl is newest on
+            // disk. (Formerly done in onload against the singleton service —
+            // moved here so "exactly one panel restores" has one owner.)
+            service.seedSessionId(lastActive);
+        }
+        this.panels.set(id, panel);
+        return panel;
     }
 
     /**
-     * Open the conversation quick-switcher. Reveals an existing view instead
-     * of recreating it (activateView detaches leaves, which would wipe the
-     * visible chat for no reason).
+     * Panel tab closed. 语义 3: never kill an in-flight run — markPanelClosed
+     * reclaims an idle process immediately and defers a busy one to its next
+     * idle point (PiAgentService.setIdle). The entry stays registered while
+     * detached so the completion notice (fired from the still-running view
+     * code) lands on a live record; the view's run `finally` reaps it.
+     */
+    closePanel(id: string): void {
+        const panel = this.panels.get(id);
+        if (!panel) return;
+        panel.view = null;
+        panel.service.markPanelClosed();
+        if (!panel.service.isBusy()) {
+            this.panels.delete(id);
+        }
+    }
+
+    /** Drop the registry entry of a closed panel whose run just landed. */
+    reapDetachedPanel(id: string): void {
+        const panel = this.panels.get(id);
+        if (panel && panel.view === null && !panel.service.isBusy()) {
+            this.panels.delete(id);
+        }
+    }
+
+    /**
+     * May a panel adopt the NEWEST jsonl on disk as its own conversation?
+     * Only when it is the sole registered panel: with a sibling alive,
+     * "newest" can be that sibling's conversation, and two workers on one
+     * session is exactly what the daemon refuses (`already active in …`).
+     *
+     * Asked at USE time (service spawn + view onOpen replay), never cached:
+     * the registration-time answer goes stale the moment a second tab opens
+     * — the TOCTOU the code review of this card flagged (2026-09-11). One
+     * question, one owner, two callers.
+     */
+    mayAdoptNewestSession(): boolean {
+        return this.panels.size <= 1;
+    }
+
+    /** Introspection for dev tooling (CDP / backend-probe dual-panel run). */
+    listPanels(): Array<{
+        id: string; open: boolean; restored: boolean;
+        busy: boolean; agentUp: boolean; sessionId: string | null;
+    }> {
+        return [...this.panels.values()].map((p) => ({
+            id: p.id,
+            open: p.view !== null,
+            restored: p.restored,
+            busy: p.service.isBusy(),
+            agentUp: p.service.isAgentUp(),
+            sessionId: p.service.getActiveSessionId(),
+        }));
+    }
+
+    // ------------------------------------------------------------------
+    // Command scoping (语义 2): act on the ACTIVE SmartPi panel
+    // ------------------------------------------------------------------
+
+    /**
+     * The visible llm-view leaf in Obsidian's native tab stack. Detection
+     * order: the tab its parent WorkspaceTabs marks active → the leaf whose
+     * container is actually shown → first leaf (语义 2: 没有激活面板时取第一个).
+     */
+    private activeLlmLeaf(): WorkspaceLeaf | null {
+        // instanceof filter: a disabled plugin that registered the SAME view
+        // type ("llm-view" — unofficial-llm-integration, 2026-09-11 CDP audit)
+        // leaves foreign ghosts in the layout. Revealing/copying one of those
+        // instead of our panels would silently break every scoped command.
+        const leaves = this.app.workspace.getLeavesOfType('llm-view')
+            .filter((l) => l.view instanceof LLMView);
+        if (leaves.length === 0) return null;
+        const tabActive = leaves.find(
+            (l) => (l.parent as unknown as { activeLeaf?: WorkspaceLeaf | null })?.activeLeaf === l
+        );
+        if (tabActive) return tabActive;
+        const visible = leaves.find((l) => l.view.containerEl.isShown?.());
+        return visible ?? leaves[0];
+    }
+
+    /** The panel view commands should act on (语义 2), or null when closed. */
+    activePanelView(): LLMView | null {
+        const view = this.activeLlmLeaf()?.view;
+        return view instanceof LLMView ? view : null;
+    }
+
+    /**
+     * Open the conversation quick-switcher on the active panel. Reveals an
+     * existing view instead of recreating it (multi-panel: detaching someone
+     * else's tab would kill a live process's host).
      */
     private async openConversationPicker() {
-        let view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
-        if (!(view instanceof LLMView)) {
+        let view = this.activePanelView();
+        if (!view) {
             await this.activateView();
-            view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+            view = this.activePanelView();
         }
-        if (view instanceof LLMView) {
+        if (view) {
             view.openConversationPicker();
         }
     }
 
     /** Open the agent-command picker (same reveal-not-recreate pattern). */
     private async openCommandPicker() {
-        let view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
-        if (!(view instanceof LLMView)) {
+        let view = this.activePanelView();
+        if (!view) {
             await this.activateView();
-            view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+            view = this.activePanelView();
         }
-        if (view instanceof LLMView) {
+        if (view) {
             await view.openCommandPicker();
         }
     }
 
     /** Open the model switcher (same reveal-not-recreate pattern). */
     private async openModelPicker() {
-        let view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
-        if (!(view instanceof LLMView)) {
+        let view = this.activePanelView();
+        if (!view) {
             await this.activateView();
-            view = this.app.workspace.getLeavesOfType('llm-view')[0]?.view;
+            view = this.activePanelView();
         }
-        if (view instanceof LLMView) {
+        if (view) {
             await view.openModelPicker();
         }
     }
 
     private initLeaf(): void {
-        if (this.app.workspace.getLeavesOfType('llm-view').length) {
+        const ours = this.app.workspace.getLeavesOfType('llm-view')
+            .filter((l) => l.view instanceof LLMView);
+        if (ours.length) {
             return;
         }
         const leaf = this.app.workspace.getRightLeaf(false);
@@ -179,14 +357,38 @@ export class LLMPlugin extends Plugin {
         }
     }
 
+    /**
+     * 语义 1 (右栏原生 tab): with panels open this only REVEALS the active
+     * one — the old `detachLeavesOfType` recreated the view and destroyed
+     * every other panel's host (and, with it, the parallel-run premise).
+     * Creating additional tabs is `openNewPanel()` (command: new-panel).
+     */
     async activateView() {
-        this.app.workspace.detachLeavesOfType('llm-view');
+        const existing = this.activeLlmLeaf();
+        if (existing) {
+            this.app.workspace.revealLeaf(existing);
+            return;
+        }
         const leaf = this.app.workspace.getRightLeaf(false);
         if (leaf) {
             await leaf.setViewState({ type: 'llm-view', active: true });
-            this.app.workspace.revealLeaf(
-                this.app.workspace.getLeavesOfType('llm-view')[0]
-            );
+            const shown = this.activeLlmLeaf() ?? leaf;
+            this.app.workspace.revealLeaf(shown);
         }
+    }
+
+    /**
+     * Open a NEW SmartPi panel as a native tab in the right sidebar
+     * (getRightLeaf(true) = new tab in the stack, never a split — 语义 1).
+     * The panel starts blank (registerPanel gives it a fresh service).
+     */
+    async openNewPanel() {
+        const leaf = this.app.workspace.getRightLeaf(true);
+        if (!leaf) {
+            await this.activateView();
+            return;
+        }
+        await leaf.setViewState({ type: 'llm-view', active: true });
+        this.app.workspace.revealLeaf(leaf);
     }
 }
