@@ -1,4 +1,4 @@
-import { Plugin, WorkspaceLeaf } from 'obsidian';
+import { Plugin, WorkspaceLeaf, WorkspaceSplit } from 'obsidian';
 import { LLMPluginSettings, DEFAULT_SETTINGS } from './types';
 import { LLMView } from '../ui/LLMView';
 import { LLMSettingTab } from '../ui/SettingsTab';
@@ -356,14 +356,7 @@ export class LLMPlugin extends Plugin {
         if (ours.length) {
             return;
         }
-        // Main-area tab, like a note: that is where Obsidian's tab bar,
-        // drag-to-split and "move to new window" live. Pushing panels into the
-        // narrow right sidebar made a 2-panel stack unreadable (icon-only tabs,
-        // identical labels) — user report 2026-09-11.
-        const leaf = this.app.workspace.getLeaf('tab');
-        if (leaf) {
-            leaf.setViewState({ type: 'llm-view', active: true });
-        }
+        void this.openPanelInSidebarTab();
     }
 
     /**
@@ -378,20 +371,56 @@ export class LLMPlugin extends Plugin {
             this.app.workspace.revealLeaf(existing);
             return;
         }
-        const leaf = this.app.workspace.getLeaf('tab');
-        if (leaf) {
-            await leaf.setViewState({ type: 'llm-view', active: true });
-            const shown = this.activeLlmLeaf() ?? leaf;
-            this.app.workspace.revealLeaf(shown);
-        }
+        await this.openPanelInSidebarTab();
     }
 
     /**
-     * Open a NEW SmartPi panel as a main-area tab (native tab bar, splittable,
-     * movable). Panels start blank — registerPanel gives them a fresh service,
-     * so they never adopt another panel's conversation.
+     * Open a NEW SmartPi panel as a tab in the right sidebar.
+     *
+     * SmartPi is a NOTE COMPANION: the right sidebar is the only place where
+     * the note you are talking about stays visible next to the conversation.
+     * Main-area tabs competed with the notes and made the binding invisible
+     * (user decision 2026-09-11, reversing the same-day main-area detour).
+     * Panels start blank — registerPanel gives them a fresh service, so a new
+     * tab never adopts another tab's conversation.
      */
     async openNewPanel() {
+        await this.openPanelInSidebarTab();
+    }
+
+    /**
+     * The right sidebar's tab group (`WorkspaceTabs`). `rightSplit.children[0]`
+     * is that group; `createLeafInParent` accepts it at runtime even though its
+     * signature says WorkspaceSplit (verified 2026-09-11: the new tab landed in
+     * the sidebar and every sibling tab survived).
+     */
+    private rightSidebarTabs(): WorkspaceSplit | null {
+        const dock = this.app.workspace.rightSplit as unknown as { children?: unknown[] } | null;
+        const tabs = dock?.children?.[0];
+        return (tabs as WorkspaceSplit) ?? null;
+    }
+
+    /**
+     * Create one panel as a NEW sidebar tab (prepended, so SmartPi keeps a
+     * stable left-most position). Fallbacks, least destructive first: the
+     * public sidebar entry (reuses its active tab), then a main-area tab.
+     * NEVER a sidebar split — that is what put two panels on top of each other
+     * (2026-09-11).
+     */
+    private async openPanelInSidebarTab(): Promise<void> {
+        const tabs = this.rightSidebarTabs();
+        if (tabs) {
+            const leaf = this.app.workspace.createLeafInParent(tabs, 0);
+            await leaf.setViewState({ type: 'llm-view', active: true });
+            this.app.workspace.revealLeaf(leaf);
+            return;
+        }
+        const side = this.app.workspace.getRightLeaf(false);
+        if (side) {
+            await side.setViewState({ type: 'llm-view', active: true });
+            this.app.workspace.revealLeaf(side);
+            return;
+        }
         await this.openPanelIn(this.app.workspace.getLeaf('tab'));
     }
 

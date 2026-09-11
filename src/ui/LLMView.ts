@@ -56,6 +56,8 @@ export class LLMView extends ItemView {
     private activeRunLabel = '';
     /** Conversation name shown in the tab header (see refreshTabTitle). */
     private displayName = '';
+    /** Distinct tab icons, cycled per panel (narrow-sidebar legibility). */
+    private static readonly PANEL_ICONS = ['bot', 'bot-message-square', 'brain', 'cpu', 'sparkles', 'message-square'];
     /** Interval that flips the run card off "正在连接 agent…" once it is up. */
     private connectingPoll?: number;
     /** Guards startNewSession against re-entry (＋ is no longer modal-gated). */
@@ -104,8 +106,14 @@ export class LLMView extends ItemView {
         try { this.app.workspace.trigger('layout-change'); } catch { /* cosmetic */ }
     }
 
+    /**
+     * Tab icon. A narrow sidebar collapses tabs to their icon, so alternating
+     * a few distinct-but-familiar icons keeps the column readable; the hover
+     * title carries the conversation name (user decision 2026-09-11).
+     */
     getIcon(): string {
-        return 'bot';
+        const n = Number(this.panelId.replace(/^p/, '')) || 1;
+        return LLMView.PANEL_ICONS[(n - 1) % LLMView.PANEL_ICONS.length];
     }
 
     async onClose() {
