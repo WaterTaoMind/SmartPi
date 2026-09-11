@@ -825,10 +825,20 @@ private deleteConversation(entry: SessionEntry): void {
             if (streamingEl && cardLive) {
                 streamingEl.removeClass('llm-progress-message');
                 const textEl = streamingEl.querySelector('.llm-progress-text');
-                if (textEl && !textEl.textContent) {
-                    textEl.textContent = `⚠️ ${error.name === 'AbortError'
+                if (textEl) {
+                    // The transient liveness line dies with the run. Leaving it
+                    // up showed "正在思考…" beside a retry button and NO error
+                    // at all — a 401/429 in concise mode read as a hang
+                    // (2026-09-11: three provider failures, zero text).
+                    textEl.querySelector('.llm-run-status-line')?.remove();
+                    const failure = `⚠️ ${error.name === 'AbortError'
                         ? 'Request cancelled'
                         : 'Request failed: ' + friendlyAgentError(error, this.backend())}`;
+                    if (textEl.textContent) {
+                        textEl.createDiv({ text: failure });
+                    } else {
+                        textEl.setText(failure);
+                    }
                 }
                 streamingEl.addClass('llm-progress-complete');
                 // Non-cancel failures are one-click recoverable (long writing

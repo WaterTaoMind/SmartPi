@@ -69,6 +69,18 @@ const PRIME_SETTLE_CANCEL_EVENTS = new Set([
     'message_update',
     'tool_execution_start',
     'compaction_start',
+    // rlm_child_update = prime's child-agent heartbeat (`rlm()` spawn). A
+    // parent waiting on a child emits NOTHING else for the whole wait, so
+    // without this the 2s grace expires mid-task: the card finalizes, the
+    // artifact collector is disposed, and every later write is lost
+    // (2026-09-11 trace, real run: agent_end → ARM at 9.2s, child updates at
+    // 10.6/10.8s, SETTLE at 12.0s while the child still had ~25s to run;
+    // that run died with plan+briefs only — no draft/cited/final). Cancel
+    // (not re-arm) is the right semantics: while a child is alive the run is
+    // NOT over, and the parent's next agent_end re-arms the timer. A child
+    // that goes silent for good leaves the run open — the StallWatcher owns
+    // that case (same trade-off as a long tool_execution_start).
+    'rlm_child_update',
 ]);
 
 /**
