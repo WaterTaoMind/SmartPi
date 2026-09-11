@@ -54,6 +54,8 @@ export class LLMView extends ItemView {
     private activeRunId = 0;
     /** Conversation name captured at run start — notification attribution. */
     private activeRunLabel = '';
+    /** Conversation name shown in the tab header (see refreshTabTitle). */
+    private displayName = '';
     /** Interval that flips the run card off "正在连接 agent…" once it is up. */
     private connectingPoll?: number;
     /** Guards startNewSession against re-entry (＋ is no longer modal-gated). */
@@ -80,8 +82,26 @@ export class LLMView extends ItemView {
         return 'llm-view';
     }
 
+    /**
+     * Tab label. Obsidian renders every tab header from this string, and the
+     * old constant 'SmartPi' made a multi-panel stack look like N identical
+     * robot icons (user report 2026-09-11). The conversation name is the useful
+     * discriminator; `refreshTabTitle()` pushes it in as soon as it is known.
+     */
     getDisplayText(): string {
-        return 'SmartPi';
+        return this.displayName ? `SmartPi · ${this.displayName}` : 'SmartPi';
+    }
+
+    /**
+     * Re-read the conversation name into the tab header. `layout-change` is the
+     * cheap nudge that makes Obsidian re-render headers (setViewState would do
+     * it too, but it recreates the view and would kill this panel's process).
+     */
+    private refreshTabTitle(): void {
+        const label = this.conversationLabel();
+        if (label === this.displayName) return;
+        this.displayName = label;
+        try { this.app.workspace.trigger('layout-change'); } catch { /* cosmetic */ }
     }
 
     getIcon(): string {
@@ -158,6 +178,7 @@ export class LLMView extends ItemView {
         // the bar lives OUTSIDE the scroller, so it is painted after the
         // replay and never fights the replay's scroll-to-bottom.
         this.refreshSessionArtifactsBar(this.activeSessionIdForHighlight());
+        this.refreshTabTitle();
     }
 
     /** Inject the persisted chat font scale as a CSS variable on the view. */
@@ -632,6 +653,7 @@ private async openConversation(entry: SessionEntry): Promise<void> {
         // highlight compares them).
         this.replaySessionFile(entry.file);
         this.refreshSessionArtifactsBar(entry.sessionId);
+        this.refreshTabTitle();
         this.conversationPanel.hide();
         new Notice(`已切换对话：${entry.title}`);
     } catch (e) {
@@ -996,6 +1018,9 @@ private deleteConversation(entry: SessionEntry): void {
             // the single teardown) so the registry entry can go with it. The
             // process itself was already disposed by PiAgentService.setIdle.
             this.plugin.reapDetachedPanel(this.panelId);
+            // The first user message is what names a fresh conversation, so
+            // this is where a brand-new panel's tab label becomes meaningful.
+            this.refreshTabTitle();
         }
     }
 
@@ -1232,6 +1257,7 @@ private async handleDialogRequest(req: any): Promise<any> {
             this.chatHistory.clear();
             this.chatHistory.showEmptyState();
             this.refreshSessionArtifactsBar(null);
+            this.refreshTabTitle();
             this.conversationPanel.refresh();
             new Notice('🧹 新对话已开始（旧对话保留在对话列表）');
         } catch (e) {

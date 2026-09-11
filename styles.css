@@ -76,6 +76,13 @@ body {
   gap: 12px;
   /* Ensure dropdowns/popups are not clipped */
   overflow: visible;
+  /* Reading measure: panels opened as main-area tabs (multi-panel default,
+     2026-09-11) are as wide as the window, and full-bleed lines were
+     unreadable (~150 chars). Sidebar panels are narrower than this, so the
+     cap is a no-op there. */
+  max-width: 900px;
+  width: 100%;
+  margin: 0 auto;
 }
 
 /* ==========================================================================

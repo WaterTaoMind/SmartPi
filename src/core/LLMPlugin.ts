@@ -65,6 +65,11 @@ export class LLMPlugin extends Plugin {
             callback: () => { void this.openNewPanel(); },
         });
         this.addCommand({
+            id: 'new-panel-window',
+            name: '新面板（独立窗口）',
+            callback: () => { void this.openPanelInWindow(); },
+        });
+        this.addCommand({
             id: 'open-conversation',
             name: '打开对话…',
             callback: () => this.openConversationPicker(),
@@ -351,17 +356,21 @@ export class LLMPlugin extends Plugin {
         if (ours.length) {
             return;
         }
-        const leaf = this.app.workspace.getRightLeaf(false);
+        // Main-area tab, like a note: that is where Obsidian's tab bar,
+        // drag-to-split and "move to new window" live. Pushing panels into the
+        // narrow right sidebar made a 2-panel stack unreadable (icon-only tabs,
+        // identical labels) — user report 2026-09-11.
+        const leaf = this.app.workspace.getLeaf('tab');
         if (leaf) {
             leaf.setViewState({ type: 'llm-view', active: true });
         }
     }
 
     /**
-     * 语义 1 (右栏原生 tab): with panels open this only REVEALS the active
-     * one — the old `detachLeavesOfType` recreated the view and destroyed
-     * every other panel's host (and, with it, the parallel-run premise).
-     * Creating additional tabs is `openNewPanel()` (command: new-panel).
+     * Focus the active SmartPi panel instead of recreating it — the old
+     * `detachLeavesOfType` destroyed every panel's host (and the runs living
+     * in them). Opening another panel is `openNewPanel()`, a window is
+     * `openPanelInWindow()`.
      */
     async activateView() {
         const existing = this.activeLlmLeaf();
@@ -369,7 +378,7 @@ export class LLMPlugin extends Plugin {
             this.app.workspace.revealLeaf(existing);
             return;
         }
-        const leaf = this.app.workspace.getRightLeaf(false);
+        const leaf = this.app.workspace.getLeaf('tab');
         if (leaf) {
             await leaf.setViewState({ type: 'llm-view', active: true });
             const shown = this.activeLlmLeaf() ?? leaf;
@@ -378,12 +387,24 @@ export class LLMPlugin extends Plugin {
     }
 
     /**
-     * Open a NEW SmartPi panel as a native tab in the right sidebar
-     * (getRightLeaf(true) = new tab in the stack, never a split — 语义 1).
-     * The panel starts blank (registerPanel gives it a fresh service).
+     * Open a NEW SmartPi panel as a main-area tab (native tab bar, splittable,
+     * movable). Panels start blank — registerPanel gives them a fresh service,
+     * so they never adopt another panel's conversation.
      */
     async openNewPanel() {
-        const leaf = this.app.workspace.getRightLeaf(true);
+        await this.openPanelIn(this.app.workspace.getLeaf('tab'));
+    }
+
+    /**
+     * Open a NEW SmartPi panel in its own window (`PaneType 'window'` — the
+     * same popout Obsidian's own "Move to new window" uses). Handy when two
+     * runs should be watched side by side across monitors.
+     */
+    async openPanelInWindow() {
+        await this.openPanelIn(this.app.workspace.getLeaf('window'));
+    }
+
+    private async openPanelIn(leaf: WorkspaceLeaf | null): Promise<void> {
         if (!leaf) {
             await this.activateView();
             return;
