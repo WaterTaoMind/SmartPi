@@ -138,6 +138,15 @@ export class PiAgentService {
     private spawnedProvider: string | null = null;
     private spawnedModel: string | null = null;
     /**
+     * Backend the LIVE process was spawned with. Compared against the current
+     * config to detect a settings-side switch — the previous check read the
+     * config from the very object the caller had just mutated in place, so it
+     * always saw "no change" and the running agent silently kept the old
+     * backend until some unrelated respawn (found by scripts/dev/backend-probe.mjs,
+     * 2026-09-11: a probe run labelled `pi` executed on the live prime process).
+     */
+    private spawnedBackend: AgentBackend | null = null;
+    /**
      * Id of the session the user is actively in. Learned from the newest
      * jsonl's session header on spawn, and updated by resetConversation()
      * after a new_session RPC. Read by resolveSessionId() so that a restart
@@ -262,11 +271,14 @@ export class PiAgentService {
      * Update settings (called when settings change)
      */
     updateSettings(settings: LLMPluginSettings): void {
-        const oldBackend = this.piConfig.agentBackend;
         this.settings = settings;
         this.piConfig = settings.piModeConfig;
         if (this.process) {
-            const backendChanged = oldBackend !== this.piConfig.agentBackend;
+            // NOTE: compare against what the process was SPAWNED with.
+            // `settings.piModeConfig` is the same object the caller mutated,
+            // so reading "the old value" out of it proves nothing.
+            const backendChanged = this.spawnedBackend !== null
+                && this.spawnedBackend !== this.piConfig.agentBackend;
             // A live set_model already moved the process onto the new model;
             // spawnedProvider/spawnedModel are updated by setModelLive so a
             // pure settings-persist (same values) does NOT kill the process.
@@ -625,6 +637,7 @@ export class PiAgentService {
         this.sessionStartTime = Date.now();
         this.spawnedProvider = this.piConfig.provider;
         this.spawnedModel = this.piConfig.model;
+        this.spawnedBackend = this.piConfig.agentBackend || 'pi';
         this.accumulatedText = '';
 
         // Set up readline for JSONL parsing
