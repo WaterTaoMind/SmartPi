@@ -231,6 +231,18 @@ export class PiAgentService {
     private lastAgentEndAt = 0;
     private promptAckAt = 0;
     private primeSettleArmedAt = 0;
+    /**
+     * Live prime child agents (`rlm()` spawn), id → last seen status, fed by
+     * `rlm_child_update` snapshots. A live child means the parent is mid-task
+     * even though its own turn just ended — the parent stays completely
+     * silent while a child works, so agent_end alone must NOT settle.
+     * 2026-09-11: heartbeats are sparse (19s gaps observed), which is why the
+     * cancel-set entry alone still lost the race (agent_end → SETTLE at 2s
+     * while the child had minutes left).
+     */
+    private primeChildren = new Map<string, string>();
+    /** A settle was held back because children were live; fire it when they drain. */
+    private primeSettleDeferredForChildren = false;
 
     constructor(settings: LLMPluginSettings, private app?: App) {
         this.settings = settings;
@@ -925,6 +937,9 @@ export class PiAgentService {
         }
         this.busy = false;
         this.runFinalText = '';
+        // The roster died with the process: a stale "live child" would block
+        // every future settle in this session.
+        this.forgetPrimeChildren();
 
         // Clear all per-run callbacks: the process is gone, so any
         // in-flight run can never produce another event. Leaving these
@@ -1223,6 +1238,11 @@ export class PiAgentService {
         if (this.isPrime && this.primeSettleTimer && PRIME_SETTLE_CANCEL_EVENTS.has(event.type)) {
             this.cancelPrimeSettle();
         }
+        // Child snapshots are the only authoritative "task still running"
+        // signal while the parent waits: keep the roster current.
+        if (this.isPrime && event.type === 'rlm_child_update') {
+            this.trackPrimeChild(event.child);
+        }
 
         switch (event.type) {
             case 'message_update':
@@ -1301,7 +1321,16 @@ export class PiAgentService {
                     // turn followed by auto_retry_start must not fail early.
                     this.primeLastRunText = text;
                     this.primeLastRunError = error;
-                    this.armPrimeSettle();
+                    if (this.primeChildren.size > 0) {
+                        // The parent's turn ended, but a child is still
+                        // working — the request is NOT over. Defer without a
+                        // timer (a timer would race the sparse heartbeats);
+                        // trackPrimeChild arms it once the roster drains.
+                        this.primeSettleDeferredForChildren = true;
+                        logger.debug('⏱️', `settle-trace defer: ${this.primeChildren.size} live rlm child(ren)`);
+                    } else {
+                        this.armPrimeSettle();
+                    }
                 } else if (error && !text) {
                     // Pi: no deferred settle — surface provider errors
                     // immediately (a settled event never follows an errored
@@ -1575,6 +1604,33 @@ export class PiAgentService {
         }, PRIME_SETTLE_GRACE_MS);
     }
 
+    /**
+     * Apply one `rlm_child_update` snapshot to the live-child roster. Terminal
+     * statuses drop the child; when the roster drains and a settle was held
+     * back for it, that settle is armed now (the parent's own continuation
+     * would re-arm it anyway, this covers a parent that simply stops).
+     */
+    private trackPrimeChild(child: { id?: unknown; status?: unknown } | undefined): void {
+        const id = typeof child?.id === 'string' ? child.id : null;
+        if (!id) return;
+        const status = typeof child?.status === 'string' ? child.status : 'running';
+        if (status === 'queued' || status === 'running') {
+            this.primeChildren.set(id, status);
+            return;
+        }
+        this.primeChildren.delete(id);
+        if (this.primeChildren.size === 0 && this.primeSettleDeferredForChildren) {
+            this.primeSettleDeferredForChildren = false;
+            this.armPrimeSettle();
+        }
+    }
+
+    /** Drop the child roster (run over / process gone). */
+    private forgetPrimeChildren(): void {
+        this.primeChildren.clear();
+        this.primeSettleDeferredForChildren = false;
+    }
+
     private cancelPrimeSettle(): void {
         if (this.primeSettleTimer) {
             clearTimeout(this.primeSettleTimer);
@@ -1641,6 +1697,7 @@ export class PiAgentService {
      */
     private settleRun(): void {
         this.cancelPrimeSettle();
+        this.forgetPrimeChildren();
         this.cancelNoRunWatchdog();
         this.stallWatcher.disarm();
         // Orphan guard: a post-settle autonomous run must not paint the
