@@ -56,8 +56,6 @@ export class LLMView extends ItemView {
     private activeRunLabel = '';
     /** Conversation name shown in the tab header (see refreshTabTitle). */
     private displayName = '';
-    /** Distinct tab icons, cycled per panel (narrow-sidebar legibility). */
-    private static readonly PANEL_ICONS = ['bot', 'bot-message-square', 'brain', 'cpu', 'sparkles', 'message-square'];
     /** Interval that flips the run card off "正在连接 agent…" once it is up. */
     private connectingPoll?: number;
     /** Guards startNewSession against re-entry (＋ is no longer modal-gated). */
@@ -107,13 +105,18 @@ export class LLMView extends ItemView {
     }
 
     /**
-     * Tab icon. A narrow sidebar collapses tabs to their icon, so alternating
-     * a few distinct-but-familiar icons keeps the column readable; the hover
-     * title carries the conversation name (user decision 2026-09-11).
+     * Tab icon: the ONE SmartPi mark, every panel (user decision 2026-09-12).
+     * Alternating icons were tried for narrow-sidebar legibility and rejected:
+     * users identify a plugin by its icon, and "which panel is which" is
+     * carried by the tooltip title (SmartPi · 会话名) instead.
      */
     getIcon(): string {
-        const n = Number(this.panelId.replace(/^p/, '')) || 1;
-        return LLMView.PANEL_ICONS[(n - 1) % LLMView.PANEL_ICONS.length];
+        return 'bot';
+    }
+
+    /** Does this panel hold a conversation yet? (Ribbon's empty-panel guard.) */
+    hasConversation(): boolean {
+        return this.chatHistory.getMessages().length > 0;
     }
 
     async onClose() {
@@ -226,8 +229,6 @@ export class LLMView extends ItemView {
         // agent — so it must not run at panel open. InputArea fires this the
         // first time the user actually types "/".
         this.inputArea.onNeedSlashCommands = () => { void this.ensureSlashCommands(); };
-        // Multi-panel entry point (see InputArea.newPanelBtn).
-        this.inputArea.onNewPanel = () => { void this.plugin.openNewPanel(); };
 
         // Conversation list sheet (overlays the chat area)
         this.conversationPanel = new ConversationPanel(chatContainer, {

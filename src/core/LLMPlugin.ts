@@ -53,7 +53,14 @@ export class LLMPlugin extends Plugin {
 
         this.addSettingTab(new LLMSettingTab(this.app, this));
         this.registerView('llm-view', (leaf) => new LLMView(leaf, this));
-        this.addRibbonIcon('bot', 'SmartPi', () => this.activateView());
+        // Ribbon = "open a new one" (user decision 2026-09-12): with panels
+        // being independent (own process, own conversation), a second click is
+        // a second workspace, not a duplicate of the first. The empty-panel
+        // guard below keeps stray clicks from stacking identical blank tabs.
+        // Notification clicks and the "Open SmartPi" command keep the FOCUS
+        // semantics (activateView) — jumping back to what notified you must
+        // never create another panel.
+        this.addRibbonIcon('bot', 'SmartPi', () => { void this.openPanelFromRibbon(); });
         this.addCommand({
             id: 'open-smartpi',
             name: 'Open SmartPi',
@@ -402,6 +409,20 @@ export class LLMPlugin extends Plugin {
             return;
         }
         await this.openPanelInSidebarTab();
+    }
+
+    /**
+     * Ribbon entry: one click, one panel — unless the active panel is still
+     * empty (no messages and no typed prompt), in which case it is revealed
+     * instead, so a double click cannot stack blank tabs.
+     */
+    async openPanelFromRibbon(): Promise<void> {
+        const view = this.activePanelView();
+        if (view && !view.hasConversation()) {
+            const leaf = this.activeLlmLeaf();
+            if (leaf) { this.app.workspace.revealLeaf(leaf); return; }
+        }
+        await this.openNewPanel();
     }
 
     /**
