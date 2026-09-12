@@ -226,7 +226,26 @@ export class PiAgentService {
     // agent_start (or any streamed output); a command whose output goes to
     // setWidget/setStatus then resolves immediately with empty text.
     private noRunWatchdog: ReturnType<typeof setTimeout> | null = null;
+    /** First look: how long before we even ask "did a run start?". */
     private static NO_RUN_GRACE_MS = 3000;
+    /** While the verdict is still open, how often to look again. */
+    private static NO_RUN_RECHECK_MS = 3000;
+    /**
+     * Minimum total wait before the "no run" verdict may fire.
+     *
+     * 3s was measured to be far too tight (2026-09-12 user report: the card
+     * showed `_(no response)_` while the agent had already queued the URL and
+     * answered 16s later). After resuming a session the harness rehydrates the
+     * session + ipython kernel BEFORE the first run starts, so the watchdog
+     * sees a silent agent and a perfectly healthy run in progress:
+     *   prompt → first agent event: 10.8s (that incident) vs 1.3-1.4s on pi.
+     * The verdict therefore needs patience, not a tighter signal — there is no
+     * response-level flag for "handled without a run" (`/help` starts a run and
+     * answers `{success:true}` like any prompt; probed 2026-09-12).
+     */
+    private static NO_RUN_MIN_TOTAL_MS = 20000;
+    /** Absolute cap: never hold a request open longer than this. */
+    private static NO_RUN_MAX_TOTAL_MS = 120000;
 
     // --- Tool stall watcher: a running tool emits NO events (protocol), so
     // silence is indistinguishable from progress — the 2026-09-02 incident had
@@ -263,6 +282,14 @@ export class PiAgentService {
     private primeChildren = new Map<string, string>();
     /** A settle was held back because children were live; fire it when they drain. */
     private primeSettleDeferredForChildren = false;
+    /** When the no-run verdict last resolved a request (late-run reporting). */
+    private lastWatchdogSettleAt = 0;
+    /**
+     * Host hook: a run started although the no-run verdict already resolved the
+     * request. The reply is NOT lost (it is in the session file), but it has no
+     * card — say so instead of logging into the void.
+     */
+    private onLateRun?: (detail: { sinceWatchdogMs: number }) => void;
 
     /**
      * Panel identity (multi-panel support). `tag` prefixes every log line this
@@ -1441,7 +1468,15 @@ export class PiAgentService {
                 // callbacks, so there is no live card to paint. Log loudly
                 // instead of streaming into the finalized card.
                 if (this.pendingRequests.length === 0 && !this.primeSettleTimer) {
-                    this.slog.warn('⚠️', 'orphan agent_start with no pending request (post-settle autonomous run?)');
+                    const sinceWatchdog = this.lastWatchdogSettleAt
+                        ? Date.now() - this.lastWatchdogSettleAt
+                        : Number.POSITIVE_INFINITY;
+                    if (sinceWatchdog < 120000) {
+                        this.slog.warn('⚠️', `late run after the no-run verdict (${Math.round(sinceWatchdog / 1000)}s) — reply has no card`);
+                        try { this.onLateRun?.({ sinceWatchdogMs: sinceWatchdog }); } catch { /* host hook must not break the run */ }
+                    } else {
+                        this.slog.warn('⚠️', 'orphan agent_start with no pending request (post-settle autonomous run?)');
+                    }
                 }
                 // A real run started: the no-run watchdog's question ("will
                 // this prompt ever start a run?") is answered yes - the
@@ -1820,18 +1855,58 @@ export class PiAgentService {
      */
     private armNoRunWatchdog(): void {
         this.cancelNoRunWatchdog();
-        this.noRunWatchdog = setTimeout(() => {
-            this.noRunWatchdog = null;
-            if (!this.busy || !this.pendingRequests.length) return;
-            // Only fire for the run-starter request: a queued steer/followUp
-            // rides on the original run and must not resolve early.
-            this.slog.info('ℹ️', 'Prompt handled without an agent run (extension command) - settling immediately');
-            this.settleRun();
-            if (this.currentSettledCallback) {
-                this.currentSettledCallback();
-                this.currentSettledCallback = undefined;
-            }
-        }, PiAgentService.NO_RUN_GRACE_MS);
+        const armedAt = Date.now();
+        this.noRunWatchdog = setTimeout(() => { void this.recheckNoRun(armedAt); }, PiAgentService.NO_RUN_GRACE_MS);
+    }
+
+    /** Best-effort `get_state.isStreaming`; null when it cannot be read. */
+    private async isAgentStreaming(): Promise<boolean | null> {
+        try {
+            const resp = await this.sendCommand({ type: 'get_state' }, 2500);
+            const v = (resp.data as { isStreaming?: unknown } | undefined)?.isStreaming;
+            return typeof v === 'boolean' ? v : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * Ask "did a run start?" repeatedly instead of once.
+     *
+     * The old single 3s shot resolved the request with an EMPTY result when the
+     * first run merely started late — the card froze as `_(no response)_`, the
+     * panel went idle and every event of the real run was dropped on the floor
+     * (2026-09-12). Two changes keep that from happening:
+     *  - the verdict needs NO_RUN_MIN_TOTAL_MS of patience (a late run cancels
+     *    this watchdog outright via agent_start, which is the normal path);
+     *  - a positively streaming agent always re-arms it, even past the floor.
+     * A genuine "handled without a run" prompt (extension command) still
+     * resolves — just after the floor instead of after 3s.
+     */
+    private async recheckNoRun(armedAt: number): Promise<void> {
+        this.noRunWatchdog = null;
+        if (!this.busy || !this.pendingRequests.length) return;
+        const elapsed = Date.now() - armedAt;
+        const streaming = await this.isAgentStreaming();
+        if (streaming === true || elapsed < PiAgentService.NO_RUN_MIN_TOTAL_MS) {
+            this.noRunWatchdog = setTimeout(
+                () => { void this.recheckNoRun(armedAt); },
+                PiAgentService.NO_RUN_RECHECK_MS);
+            return;
+        }
+        if (elapsed >= PiAgentService.NO_RUN_MAX_TOTAL_MS) {
+            this.slog.warn('⚠️', `no agent run after ${Math.round(elapsed / 1000)}s — resolving anyway`);
+        } else {
+            this.slog.info('ℹ️', `no agent run after ${Math.round(elapsed / 1000)}s — prompt handled without a run`);
+        }
+        // Remember the verdict: if a run shows up anyway (slow rehydration we
+        // cannot observe), the host tells the user instead of dropping it.
+        this.lastWatchdogSettleAt = Date.now();
+        this.settleRun();
+        if (this.currentSettledCallback) {
+            this.currentSettledCallback();
+            this.currentSettledCallback = undefined;
+        }
     }
 
     private cancelNoRunWatchdog(): void {
@@ -2003,6 +2078,11 @@ export class PiAgentService {
     }
 
     /** UI hook: extension wants the prompt input pre-filled (pasteToEditor). */
+    /** Host hook for a run that started after the no-run verdict (see onLateRun). */
+    setLateRunHandler(cb?: (detail: { sinceWatchdogMs: number }) => void): void {
+        this.onLateRun = cb;
+    }
+
     setEditorTextHandler(cb: (text: string) => void): void {
         this.onEditorText = cb;
     }

@@ -254,6 +254,13 @@ export class LLMView extends ItemView {
         // alert uses, so the user's notification settings apply uniformly).
         // Refresh ticks only update the elapsed-minutes line. Never aborts —
         // the stop button stays the human's decision.
+        // A run that starts after the no-run verdict has no card to render into
+        // (2026-09-12: the reply existed in the session but the panel showed
+        // `_(no response)_`). The reply is not lost — say where it is.
+        this.llmService.setLateRunHandler(() => {
+            new Notice(`${this.statusTag()} 上一轮的回复来晚了，没有显示在卡片里；内容已写入会话记录，切走再切回即可看到。`, 12000);
+        });
+
         this.llmService.setStallHandler((info: StallWarningInfo) => {
             // The CARD update needs a live card (a stale tick from a
             // superseded run must not paint a rebound card) — but the ALERTS

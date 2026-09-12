@@ -55,6 +55,11 @@ export class LLMService {
     }
 
     /** Subscribe to tool-stall warnings (see StallWatcher; advisory only). */
+    /** Host hook: a run started after the no-run verdict (see PiAgentService). */
+    setLateRunHandler(cb?: (detail: { sinceWatchdogMs: number }) => void): void {
+        this.piAgentService.setLateRunHandler(cb);
+    }
+
     setStallHandler(cb: (info: StallWarningInfo) => void): void {
         this.piAgentService.setStallHandler(cb);
     }

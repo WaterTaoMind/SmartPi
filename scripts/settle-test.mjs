@@ -114,6 +114,14 @@ const onPrompt = (message) => {
     } else if (message.indexOf('scenario:busyrefuse') === 0) {
         // Never reached: this scenario's plain prompt is REFUSED before a run
         // (the plugin is idle, the agent is not — see cmd handling below).
+    } else if (message.indexOf('scenario:slate') === 0) {
+        // Late start: agent_start at 5s — beyond the OLD 3s no-run grace.
+        // Regression for 2026-09-12: the watchdog used to resolve this request
+        // with '' while the run was still rehydrating (the panel showed the
+        // empty-reply placeholder, the real reply was dropped).
+        emit({ type: 'agent_start' }, 5000);
+        delta('S', 5100);
+        end('S-answer', 5200);
     } else if (message.indexOf('scenario:compactprobe') === 0) {
         // PROBE (never asserted): does compaction_end-without-continue
         // exist? If the fork never emits it, the request hangs here by
@@ -248,7 +256,7 @@ async function withTimeout(promise, ms, label) {
 }
 
 // Six scenarios, concurrent — each pins its own child pid.
-const [trail, quiet, slow, silent, orphan, probe, busyRef] = await Promise.all([
+const [trail, quiet, slow, silent, orphan, probe, busyRef, slate] = await Promise.all([
     drive('trail', 60),
     drive('quiet', 60),
     drive('slowstart', 60),
@@ -256,6 +264,7 @@ const [trail, quiet, slow, silent, orphan, probe, busyRef] = await Promise.all([
     drive('orphan', 60),
     drive('compactprobe', 60),
     drive('busyrefuse', 60),
+    drive('slate', 60),
 ]);
 
 // T-trail: trailing message_end/turn_end/empty-queue/setStatus must not
@@ -267,10 +276,12 @@ trail.shutdown();
 
 // T-quiet: pure ack resolves '' at ~3s via the no-run watchdog
 // (latency from prompt receipt — cold start is excluded, see drive).
-await withTimeout(quiet.done, 7000, 'quiet resolve');
+// T-quiet: a pure ack (no run) still resolves '' — but only after the
+// NO_RUN_MIN_TOTAL_MS floor (20s), not after the old 3s.
+await withTimeout(quiet.done, 45000, 'quiet resolve');
 const quietR = quiet.result();
 const quietDt = quiet.ackLatency();
-const okQuiet = quietR.resolutions === 1 && quietR.lastText === '' && quietDt > 2500 && quietDt < 4500;
+const okQuiet = quietR.resolutions === 1 && quietR.lastText === '' && quietDt > 15000 && quietDt < 35000;
 quiet.shutdown();
 
 // T-slowstart: agent_start at 2.5s still beats the watchdog — exactly one
@@ -319,12 +330,20 @@ const okBusyRef = busyR.resolutions === 1 && busyR.lastText === 'Q-answer'
     && busyRef.notifies.some((m) => typeof m === 'string' && m.includes('排队'));
 busyRef.shutdown();
 
+// T-slate: a run starting at 5s (past the old 3s grace) must still deliver its
+// text — the watchdog may only conclude "no run" after the patience floor.
+await withTimeout(slate.done, 25000, 'slate resolve');
+const slateR = slate.result();
+const okSlate = slateR.resolutions === 1 && slateR.lastText === 'S-answer';
+slate.shutdown();
+
 const checks = [
     ['trailing-events-settle', okTrail, `result=${JSON.stringify(trailR)}`],
     ['quiet-prompt-watchdog', okQuiet, `result=${JSON.stringify(quietR)} ackDt=${quietDt}`],
     ['slow-start-no-early-fire', okSlow, `result=${JSON.stringify(slowR)} ackDt=${slowDt}`],
     ['run-silence-warns', okSilent, `warns=${JSON.stringify(silent.warns.map((w) => ({ first: w.first, tool: w.toolName, msg: w.message })))}`],
     ['orphan-drops-silently', okOrphan, `result=${JSON.stringify(orphanR)} postChunks=${postChunks.length}`],
+    ['late-run-not-stolen-by-watchdog', okSlate, `result=${JSON.stringify(slateR)}`],
     ['busy-refusal-requeues-as-follow-up', okBusyRef,
         `result=${JSON.stringify(busyR)} followUp=${!!busyFollowUp} cmds=${JSON.stringify(busyIo.map((r) => r.cmd.type))} notifies=${JSON.stringify(busyRef.notifies)}`],
 ];
