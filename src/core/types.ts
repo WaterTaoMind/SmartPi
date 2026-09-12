@@ -238,6 +238,16 @@ export interface LLMResponse {
     result: string;
     conversationId?: string;
     error?: string;
+    /**
+     * Why `result` is empty. Two very different situations used to render as
+     * the same `_(no response)_` placeholder (2026-09-12):
+     * - 'no-run': the prompt was handled without starting an agent run
+     *   (extension command). Empty is CORRECT — the command's effect was its
+     *   output; the UI stays quiet.
+     * - 'no-text': a run happened but produced no text (the documented
+     *   occasional empty model reply). That is a FAILURE and must say so.
+     */
+    emptyReason?: 'no-run' | 'no-text';
 }
 
 export interface RequestState {

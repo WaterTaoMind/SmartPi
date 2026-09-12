@@ -73,6 +73,18 @@ export class LLMView extends ItemView {
         this.panelRestored = panel.restored;
     }
 
+    /**
+     * What to render when the run produced no text. The two cases are NOT the
+     * same: a prompt handled without a run (extension command) is quiet by
+     * design, while a run that answered nothing is a failure the user must be
+     * able to act on (2026-09-12: both used to read `_(no response)_`, which
+     * made a silent failure look like a normal no-op).
+     */
+    private emptyOutputText(response: { emptyReason?: 'no-run' | 'no-text' }): string {
+        if (response.emptyReason === 'no-run') return '（本轮未启动 agent 任务，无输出）';
+        return '⚠️ 本轮没有返回文本（模型空回复）。可以点 ↻ 重新生成，或换个说法再发一次。';
+    }
+
     /** Short attribution tag for status lines / notices, e.g. `[p2]`. */
     private statusTag(): string {
         return `[${this.panelId}]`;
@@ -932,7 +944,7 @@ private deleteConversation(entry: SessionEntry): void {
             // Verbose: keep continuity with what streamed.
             const finalText = (concise
                 ? (response.result || accumulated)
-                : (accumulated || response.result)) || '_(no response)_';
+                : (accumulated || response.result)) || this.emptyOutputText(response);
 
             // Finalize the streaming card: markdown via Obsidian's renderer,
             // tool-trace lines preserved above the final text, action buttons.

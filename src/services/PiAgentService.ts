@@ -1934,6 +1934,12 @@ export class PiAgentService {
         this.currentToolEndCallback = undefined;
         this.currentNotifyCallback = undefined;
         const text = this.runFinalText || this.accumulatedText || '';
+        // Empty text is never ambiguous: either no run was needed (extension
+        // command) or a run happened and gave us nothing. The watchdog verdict
+        // records itself in lastWatchdogSettleAt just before settling.
+        const emptyReason: 'no-run' | 'no-text' | undefined = text
+            ? undefined
+            : (Date.now() - this.lastWatchdogSettleAt < 5000 ? 'no-run' : 'no-text');
         const reqs = this.pendingRequests.splice(0);
         this.setIdle();
         this.runFinalText = '';
@@ -1945,7 +1951,7 @@ export class PiAgentService {
         this.syncActiveSession().catch(() => {});
         for (const r of reqs) {
             try { r.cleanup?.(); } catch { /* ignore */ }
-            r.resolve({ result: text });
+            r.resolve({ result: text, ...(emptyReason ? { emptyReason } : {}) });
         }
     }
 

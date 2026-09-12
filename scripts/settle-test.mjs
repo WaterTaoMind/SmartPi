@@ -114,6 +114,11 @@ const onPrompt = (message) => {
     } else if (message.indexOf('scenario:busyrefuse') === 0) {
         // Never reached: this scenario's plain prompt is REFUSED before a run
         // (the plugin is idle, the agent is not — see cmd handling below).
+    } else if (message.indexOf('scenario:emptyreply') === 0) {
+        // A run happened and produced NO text: the documented occasional empty
+        // model reply. Must be reported as a failure, not as a quiet no-op.
+        emit({ type: 'agent_start' }, 30);
+        end('', 80);
     } else if (message.indexOf('scenario:slate') === 0) {
         // Late start: agent_start at 5s — beyond the OLD 3s no-run grace.
         // Regression for 2026-09-12: the watchdog used to resolve this request
@@ -207,6 +212,7 @@ async function drive(scenario, warnSeconds, extra = {}) {
     const t0 = Date.now();
     let resolutions = 0;
     let lastText = null;
+    let lastResponse = null;
     let resolveT = 0;
     const done = service.sendRequest({
         prompt,
@@ -214,7 +220,7 @@ async function drive(scenario, warnSeconds, extra = {}) {
         onNotify: (req) => notifies.push(req && req.message),
         ...extra,
     }).then(
-        (r) => { resolutions++; lastText = r.result; resolveT = Date.now(); },
+        (r) => { resolutions++; lastText = r.result; lastResponse = r; resolveT = Date.now(); },
         (e) => { lastText = `REJECTED:${e && e.message}`; },
     );
     // Cold start (spawn + readiness probes) is async; gate the timing window
@@ -233,7 +239,8 @@ async function drive(scenario, warnSeconds, extra = {}) {
                 // readiness probes) is shared and slow under concurrency;
                 // threshold assertions must measure from prompt receipt.
                 ackLatency: () => resolveT > 0 ? resolveT - ackAt : Date.now() - ackAt,
-                result: () => ({ resolutions, lastText, resolveT }),
+                result: () => ({ resolutions, lastText, resolveT,
+                    emptyReason: lastResponse ? lastResponse.emptyReason : undefined }),
                 isBusy: () => service.isBusy(),
                 shutdown: () => service.shutdown(),
             };
@@ -256,7 +263,7 @@ async function withTimeout(promise, ms, label) {
 }
 
 // Six scenarios, concurrent — each pins its own child pid.
-const [trail, quiet, slow, silent, orphan, probe, busyRef, slate] = await Promise.all([
+const [trail, quiet, slow, silent, orphan, probe, busyRef, slate, emptyRep] = await Promise.all([
     drive('trail', 60),
     drive('quiet', 60),
     drive('slowstart', 60),
@@ -265,6 +272,7 @@ const [trail, quiet, slow, silent, orphan, probe, busyRef, slate] = await Promis
     drive('compactprobe', 60),
     drive('busyrefuse', 60),
     drive('slate', 60),
+    drive('emptyreply', 60),
 ]);
 
 // T-trail: trailing message_end/turn_end/empty-queue/setStatus must not
@@ -281,7 +289,9 @@ trail.shutdown();
 await withTimeout(quiet.done, 45000, 'quiet resolve');
 const quietR = quiet.result();
 const quietDt = quiet.ackLatency();
-const okQuiet = quietR.resolutions === 1 && quietR.lastText === '' && quietDt > 15000 && quietDt < 35000;
+const okQuiet = quietR.resolutions === 1 && quietR.lastText === ''
+    && quietR.emptyReason === 'no-run'          // quiet by design: no run started
+    && quietDt > 15000 && quietDt < 35000;
 quiet.shutdown();
 
 // T-slowstart: agent_start at 2.5s still beats the watchdog — exactly one
@@ -337,6 +347,14 @@ const slateR = slate.result();
 const okSlate = slateR.resolutions === 1 && slateR.lastText === 'S-answer';
 slate.shutdown();
 
+// T-emptyreply: a run that returned no text is a FAILURE — the reason must say
+// so ('no-text'), so the UI can tell it apart from a quiet extension command.
+await withTimeout(emptyRep.done, 15000, 'emptyreply resolve');
+const emptyR = emptyRep.result();
+const okEmptyRep = emptyR.resolutions === 1 && emptyR.lastText === ''
+    && emptyR.emptyReason === 'no-text';
+emptyRep.shutdown();
+
 const checks = [
     ['trailing-events-settle', okTrail, `result=${JSON.stringify(trailR)}`],
     ['quiet-prompt-watchdog', okQuiet, `result=${JSON.stringify(quietR)} ackDt=${quietDt}`],
@@ -344,6 +362,7 @@ const checks = [
     ['run-silence-warns', okSilent, `warns=${JSON.stringify(silent.warns.map((w) => ({ first: w.first, tool: w.toolName, msg: w.message })))}`],
     ['orphan-drops-silently', okOrphan, `result=${JSON.stringify(orphanR)} postChunks=${postChunks.length}`],
     ['late-run-not-stolen-by-watchdog', okSlate, `result=${JSON.stringify(slateR)}`],
+    ['empty-reply-reported-as-failure', okEmptyRep, `result=${JSON.stringify(emptyR)}`],
     ['busy-refusal-requeues-as-follow-up', okBusyRef,
         `result=${JSON.stringify(busyR)} followUp=${!!busyFollowUp} cmds=${JSON.stringify(busyIo.map((r) => r.cmd.type))} notifies=${JSON.stringify(busyRef.notifies)}`],
 ];
