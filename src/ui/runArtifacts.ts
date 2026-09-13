@@ -127,6 +127,65 @@ export function extractWriteConfirmations(text: unknown, vaultRoot?: string): st
 }
 
 /**
+ * Product-MANIFEST shapes: a run's own scripts reporting the files they (or
+ * their readers) produced. Distinct from write confirmations — these carry a
+ * path plus a product-ish marker, not a verb:
+ *
+ *   /Users/…/AgentOutputs/<run>/chunk0.md 24893 bytes; sections: 0 - 5 …
+ *   === md-to-deck (DRY-RUN) === file: /Users/…/<note>.md
+ *   SOURCE-VERIFY /Users/…/<note>.md RESULT PASS
+ *   … 保存为 x.md
+ *
+ * Why this matters (2026-09-14 incident): the Rauch run's reader fan-out wrote
+ * `AgentOutputs/<run>/chunk*.md` through SUBAGENTS, whose tool traffic never
+ * reaches this host — the parent's own tool results were the only naming
+ * evidence, and they arrived in exactly this shape. Without extracting them the
+ * author claimed nothing, the cross-talk fence had nothing to exclude, and a
+ * concurrent sibling panel listed those files as its own.
+ *
+ * Deliberately gated by the marker: a plain listing (`ls`, `grep`, directory
+ * dumps) names files without any of these markers and must NOT become a claim —
+ * over-claiming is what would let a sibling re-absorb someone else's output.
+ */
+const MANIFEST_PATTERNS: RegExp[] = [
+    // "<path> 24893 bytes" / "<path> 4115 字节" (reader + aggregation reports)
+    /([^\s"'`()[\]]{1,300}\.md)\s+\d+\s*(?:bytes|字节)/giu,
+    // "file: <path>" (deck pipeline headers)
+    /\bfile:\s*([^\s"'`()[\]]{1,300}\.md)/giu,
+    // "SOURCE-VERIFY <path> RESULT PASS/FAIL"
+    /SOURCE-VERIFY\s+([^\s"'`()[\]]{1,300}\.md)/giu,
+    // "保存为 <path>" / "已保存为 <path>"
+    /保存为\s*["'`]?([^\s"'`()[\]]{1,300}\.md)/gu,
+];
+
+/**
+ * Paths named by product manifests inside one tool result. Same normalization
+ * as the other extractors: vault-absolute paths lose the root, `~` and paths
+ * outside the vault are dropped, garbage never throws.
+ */
+export function extractProductManifests(text: unknown, vaultRoot?: string): string[] {
+    if (typeof text !== 'string' || !text) return [];
+    const found = new Set<string>();
+    const root = (vaultRoot ?? '').replace(/\/+$/, '');
+    const scan = text.slice(0, MAX_TOOL_TEXT);
+    for (const pattern of MANIFEST_PATTERNS) {
+        // Fresh lastIndex per call: the regexes are module-level and stateful.
+        pattern.lastIndex = 0;
+        for (const match of scan.matchAll(pattern)) {
+            let p = match[1];
+            if (p.startsWith('~')) continue;
+            if (p.startsWith('/')) {
+                if (!root || !p.startsWith(root + '/')) continue;
+                p = p.slice(root.length + 1);
+            }
+            const rel = normalizeVaultPath(p);
+            if (rel) found.add(rel);
+        }
+    }
+    return [...found];
+}
+
+/**
  * A watched root. `dir` is vault-relative ('' = the vault root itself).
  * Non-recursive roots match only files directly inside them.
  */

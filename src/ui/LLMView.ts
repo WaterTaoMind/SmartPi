@@ -1,7 +1,7 @@
 import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App, TFile, TAbstractFile } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
 import { toolLabel } from './toolPresentation';
-import { ArtifactChange, ARTIFACT_STORE_CAP, extractTouchedPaths, extractWriteConfirmations, filterRunArtifacts, RunArtifactResult } from './runArtifacts';
+import { ArtifactChange, ARTIFACT_STORE_CAP, extractProductManifests, extractTouchedPaths, extractWriteConfirmations, filterRunArtifacts, RunArtifactResult } from './runArtifacts';
 import { AgentBackend, LLMRequest, RequestState, QueueState, StallWarningInfo, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
@@ -916,10 +916,16 @@ private deleteConversation(entry: SessionEntry): void {
                     }
                 },
                 onToolEnd: (toolName: string, isError: boolean, result?: string, toolCallId?: string) => {
-                    // Naming evidence #2: a write helper usually echoes the file
-                    // it produced ("written <path> 6791") even when the args
-                    // never spelled the path out (title-derived filenames).
+                    // Naming evidence #2/#3 (both from MY OWN tool results, so
+                    // they are evidence about my run, not about the vault):
+                    // write confirmations ("written <path> 6791") and product
+                    // manifests ("<path> 24893 bytes", "file: <path>",
+                    // "SOURCE-VERIFY <path> …"). The manifests are what carry
+                    // SUBAGENT products — their tallies arrive via the parent's
+                    // aggregation output, never via the children's own traffic
+                    // (2026-09-14 incident: the fence was blind to exactly this).
                     for (const p of extractWriteConfirmations(result, this.vaultPath())) ownedPaths.add(p);
+                    for (const p of extractProductManifests(result, this.vaultPath())) ownedPaths.add(p);
                     if (!isCurrent()) return;
                     if (!concise) {
                         const label = (toolCallId && toolLabels.get(toolCallId)) || toolLabel(toolName, undefined);

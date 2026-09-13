@@ -33,7 +33,7 @@ await build({
     outfile: bundlePath,
     logLevel: 'silent',
 });
-const { filterRunArtifacts, mergeArtifactLists, extractTouchedPaths, extractWriteConfirmations, ARTIFACT_STORE_CAP,
+const { filterRunArtifacts, mergeArtifactLists, extractTouchedPaths, extractWriteConfirmations, extractProductManifests, ARTIFACT_STORE_CAP,
     DEFAULT_ARTIFACT_ROOTS, DEFAULT_ARTIFACT_EXCLUSIONS } =
     createRequire(bundlePath)(bundlePath);
 
@@ -268,6 +268,35 @@ check('confirm-non-markdown-ignored', eq(
 check('confirm-garbage-safe', eq(
     [extractWriteConfirmations(null), extractWriteConfirmations(12345), extractWriteConfirmations('')],
     [[], [], []]));
+
+// ⑬c product manifests — the naming evidence for SUBAGENT products: the
+// children's own traffic never reaches the host, so the parent's aggregation
+// output (path + marker) is the only claim. Real samples from the 2026-09-14
+// incident are the first two cases.
+check('manifest-bytes-line', eq(
+    extractProductManifests('…/AgentOutputs/2026-09-13-run/chunk0.md 24893 bytes; sections: 0 - 5'),
+    ['…/AgentOutputs/2026-09-13-run/chunk0.md'].map((p) => p)));
+check('manifest-absolute-and-summary', eq(
+    extractProductManifests('… /Users/demo/example-vault/AgentOutputs/r/chunk3.summary.md 4115 bytes', '/Users/demo/example-vault'),
+    ['AgentOutputs/r/chunk3.summary.md']));
+check('manifest-file-header', eq(
+    extractProductManifests('=== md-to-deck (DRY-RUN) === file: /Users/demo/example-vault/flow.md separators: 2 -> 22', '/Users/demo/example-vault'),
+    ['flow.md']));
+check('manifest-source-verify', eq(
+    extractProductManifests('SOURCE-VERIFY /Users/demo/example-vault/note.md RESULT PASS findings=0', '/Users/demo/example-vault'),
+    ['note.md']));
+check('manifest-chinese-saved-as', eq(
+    extractProductManifests('导出完成，保存为 AgentOutputs/r/summary.md'), ['AgentOutputs/r/summary.md']));
+// Negative: a plain listing must NOT become a claim (over-claiming is what lets
+// a sibling re-absorb someone else's output).
+check('manifest-ls-line-rejected', eq(
+    extractProductManifests('-rw-r--r--  1 hui  staff  4115 Sep 13 23:10 chunk3.summary.md'), []));
+check('manifest-bare-listing-rejected', eq(
+    extractProductManifests('chunk0.md\nchunk1.md\nchunk2.md'), []));
+check('manifest-outside-vault-rejected', eq(
+    extractProductManifests('/tmp/scratch.md 12 bytes', '/Users/demo/example-vault'), []));
+check('manifest-garbage-safe', eq(
+    [extractProductManifests(null), extractProductManifests(42), extractProductManifests('')], [[], [], []]));
 
 // ⑭ cross-talk fence — a sibling panel's claimed paths are dropped, everything
 // else keeps the window rule (no artifact is lost just because nobody named it).
