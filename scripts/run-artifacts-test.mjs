@@ -33,7 +33,7 @@ await build({
     outfile: bundlePath,
     logLevel: 'silent',
 });
-const { filterRunArtifacts, mergeArtifactLists, extractTouchedPaths, ARTIFACT_STORE_CAP,
+const { filterRunArtifacts, mergeArtifactLists, extractTouchedPaths, extractWriteConfirmations, ARTIFACT_STORE_CAP,
     DEFAULT_ARTIFACT_ROOTS, DEFAULT_ARTIFACT_EXCLUSIONS } =
     createRequire(bundlePath)(bundlePath);
 
@@ -48,6 +48,8 @@ function check(name, cond, detail) {
 const T0 = 1_000_000;            // runStartMs
 const at = (ms) => T0 + ms;
 const run = (changes, extra = {}) => filterRunArtifacts({ changes, runStartMs: T0, ...extra });
+/** A run that NAMED these paths (tool args / write confirmations). */
+const claim = (...paths) => ({ claimedPaths: paths });
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // ① mtimeMs < runStartMs excluded (and === boundary kept)
@@ -99,11 +101,13 @@ check('dedupe-path', eq(
     check('cap-zero', run(many, { cap: 0 }).files.length === 0 && run(many, { cap: 0 }).overflow === 25);
 }
 
-// ⑦ mtime ascending order (write order = display order, deep nested included)
+// ⑦ mtime ascending order (write order = display order, deep nested included).
+// The root-level entry is named, as the shared root now requires.
 check('mtime-ascending', eq(
     run([{ path: 'AgentOutputs/2026-09-10-run/deep/third.md', mtimeMs: at(30) },
          { path: 'plan.md', mtimeMs: at(10), created: true },
-         { path: 'AgentOutputs/second.md', mtimeMs: at(20) }]).files,
+         { path: 'AgentOutputs/second.md', mtimeMs: at(20) }],
+        claim('plan.md')).files,
     ['plan.md', 'AgentOutputs/second.md', 'AgentOutputs/2026-09-10-run/deep/third.md']));
 
 // ⑧ empty / garbage input: empty result, never throws
@@ -119,31 +123,34 @@ check('missing-runStartMs-safe', eq(
     filterRunArtifacts({ changes: [{ path: 'plan.md', mtimeMs: at(1) }] }), { files: [], overflow: 0 }));
 
 // ⑨ vault root is NON-recursive: a same-named file in a subdir never qualifies
+// (the root entry is named; the nested one is outside every root anyway)
 check('root-nonrecursive', eq(
     run([{ path: 'plan.md', mtimeMs: at(1), created: true },
-         { path: 'notes/plan.md', mtimeMs: at(2), created: true }]).files,
+         { path: 'notes/plan.md', mtimeMs: at(2), created: true }],
+        claim('plan.md')).files,
     ['plan.md']));
 
-// ⑨b shared-root rule (2026-09-10 fix): the vault root is shared with queue
-// monitors and Obsidian re-saves, so there only files the run CREATED count.
-check('root-created-accepted', eq(
-    run([{ path: '2026-09-10-dated-note.md', mtimeMs: at(1), created: true }]).files,
+// ⑨b shared-root rule v2 (2026-09-13): the vault root is a shared NAMESPACE
+// (launchd monitors, Obsidian plugins, OTHER panels all write there), so it
+// accepts only files this run CREATED and NAMED. Naming beats the old
+// `conversation_id` probe: pipeline notes without that marker (Gmail-Digest…)
+// can no longer slip in, and a sibling panel's note cannot either.
+check('root-created-and-named-accepted', eq(
+    run([{ path: '2026-09-10-dated-note.md', mtimeMs: at(1), created: true }],
+        claim('2026-09-10-dated-note.md')).files,
     ['2026-09-10-dated-note.md']));
-check('root-modified-rejected', eq(
-    run([{ path: 'To-read.md', mtimeMs: at(1), created: false }]).files, []));
-check('root-created-undefined-rejected', eq(
-    run([{ path: 'To-read.md', mtimeMs: at(1) }]).files, []));
-// ⑨c batch-pipeline provenance: a file the To-read monitor created while the
-// run was live is NOT this run's output (2026-09-10 second report)
-check('root-pipeline-owned-rejected', eq(
-    run([{ path: 'Example-Topic.md', mtimeMs: at(1), created: true, pipelineOwned: true }]).files, []));
-check('root-agent-created-accepted', eq(
-    run([{ path: '2026-09-09-example.md', mtimeMs: at(1), created: true, pipelineOwned: false }]).files,
-    ['2026-09-09-example.md']));
-// run-scoped roots ignore the pipeline marker: AgentOutputs/ is agent-only,
-// and the marker must not silently drop real output there
-check('run-scoped-pipeline-marker-ignored', eq(
-    run([{ path: 'AgentOutputs/run/a.md', mtimeMs: at(1), created: true, pipelineOwned: true }]).files,
+check('root-created-but-unnamed-rejected', eq(
+    run([{ path: 'daily-digest-2026-09-12.md', mtimeMs: at(1), created: true }]).files, []));
+check('root-unnamed-other-panel-note-rejected', eq(
+    run([{ path: 'agent-course-example.md', mtimeMs: at(1), created: true }]).files, []));
+check('root-named-but-modified-rejected', eq(
+    run([{ path: 'To-read.md', mtimeMs: at(1), created: false }], claim('To-read.md')).files, []));
+check('root-named-but-created-undefined-rejected', eq(
+    run([{ path: 'To-read.md', mtimeMs: at(1) }], claim('To-read.md')).files, []));
+// run-scoped directory keeps the WINDOW rule: subagent deliverables are named
+// in the parent briefs by basename only, so naming must NOT gate AgentOutputs
+check('run-scoped-unnamed-still-accepted', eq(
+    run([{ path: 'AgentOutputs/run/a.md', mtimeMs: at(1), created: true }]).files,
     ['AgentOutputs/run/a.md']));
 // run-scoped roots keep the looser rule: re-writing an AgentOutputs file the
 // run itself created earlier is still this run's work
@@ -171,8 +178,11 @@ check('defaults-shape',
     DEFAULT_ARTIFACT_ROOTS.length === 2 && DEFAULT_ARTIFACT_ROOTS[0].dir === 'AgentOutputs'
         && DEFAULT_ARTIFACT_ROOTS[0].recursive === true
         && DEFAULT_ARTIFACT_ROOTS[1].dir === '' && DEFAULT_ARTIFACT_ROOTS[1].recursive === false
-        // the shared vault root must stay created-only (2026-09-10 fix)
-        && DEFAULT_ARTIFACT_ROOTS[1].createdOnly === true);
+        // the shared vault root must stay created-only AND naming-gated
+        && DEFAULT_ARTIFACT_ROOTS[1].createdOnly === true
+        && DEFAULT_ARTIFACT_ROOTS[1].claimedOnly === true
+        // …while the run-scoped directory is NOT naming-gated (basename briefs)
+        && DEFAULT_ARTIFACT_ROOTS[0].claimedOnly !== true);
 
 // ---------------------------------------------------------------------------
 // mergeArtifactLists — the SessionStore union (task card 历史会话保留产出清单)
@@ -240,6 +250,24 @@ check('extract-garbage-safe', eq(
     [extractTouchedPaths('ipython', null), extractTouchedPaths('bash', 'raw string with x/y.md'),
      extractTouchedPaths('write', { nested: { path: 'i/j.md' } })],
     [[], ['x/y.md'], ['i/j.md']]));
+
+// ⑬b write confirmations — the naming evidence that rescues a write helper
+// whose args never spelled the path out (title-derived filenames).
+check('confirm-absolute-path', eq(
+    extractWriteConfirmations('written /Users/demo/example-vault/x.md 6791', '/Users/demo/example-vault'),
+    ['x.md']));
+check('confirm-relative-and-chinese', eq(
+    extractWriteConfirmations('已写入 AgentOutputs/run/summary.md（4336 字节）'),
+    ['AgentOutputs/run/summary.md']));
+check('confirm-without-path-is-empty', eq(
+    extractWriteConfirmations('written 7617 summary 汉字+字符数: 73'), []));
+check('confirm-outside-vault-rejected', eq(
+    extractWriteConfirmations('written /tmp/scratch.md 12', '/Users/demo/example-vault'), []));
+check('confirm-non-markdown-ignored', eq(
+    extractWriteConfirmations('written /Users/demo/example-vault/a.svg 9', '/Users/demo/example-vault'), []));
+check('confirm-garbage-safe', eq(
+    [extractWriteConfirmations(null), extractWriteConfirmations(12345), extractWriteConfirmations('')],
+    [[], [], []]));
 
 // ⑭ cross-talk fence — a sibling panel's claimed paths are dropped, everything
 // else keeps the window rule (no artifact is lost just because nobody named it).

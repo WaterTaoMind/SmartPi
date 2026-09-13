@@ -1,7 +1,7 @@
 import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App, TFile, TAbstractFile } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
 import { toolLabel } from './toolPresentation';
-import { ArtifactChange, ARTIFACT_STORE_CAP, extractTouchedPaths, filterRunArtifacts, RunArtifactResult } from './runArtifacts';
+import { ArtifactChange, ARTIFACT_STORE_CAP, extractTouchedPaths, extractWriteConfirmations, filterRunArtifacts, RunArtifactResult } from './runArtifacts';
 import { AgentBackend, LLMRequest, RequestState, QueueState, StallWarningInfo, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
@@ -916,6 +916,10 @@ private deleteConversation(entry: SessionEntry): void {
                     }
                 },
                 onToolEnd: (toolName: string, isError: boolean, result?: string, toolCallId?: string) => {
+                    // Naming evidence #2: a write helper usually echoes the file
+                    // it produced ("written <path> 6791") even when the args
+                    // never spelled the path out (title-derived filenames).
+                    for (const p of extractWriteConfirmations(result, this.vaultPath())) ownedPaths.add(p);
                     if (!isCurrent()) return;
                     if (!concise) {
                         const label = (toolCallId && toolLabels.get(toolCallId)) || toolLabel(toolName, undefined);
@@ -1101,6 +1105,11 @@ private deleteConversation(entry: SessionEntry): void {
                 changes,
                 runStartMs,
                 ...(cap !== undefined ? { cap } : {}),
+                // Naming evidence for the shared vault root (it accepts nothing
+                // unnamed) …
+                ...(ownedPaths.size > 0 ? { claimedPaths: [...ownedPaths] } : {}),
+                // … and the fence for the run-scoped directory, where another
+                // panel's concurrent run is the only cross-talk source.
                 ...(exclude.length > 0 ? { excludePaths: exclude } : {}),
             });
         };
@@ -1112,23 +1121,11 @@ private deleteConversation(entry: SessionEntry): void {
             // Folder events fire too; only markdown files can be artifacts.
             if (!(file instanceof TFile)) return;
             if (!file.path.toLowerCase().endsWith('.md')) return;
-            // Only CREATEs need the pipeline-provenance probe (the shared vault
-            // root accepts creates only), so the head read stays off the hot
-            // path: modify events are far more frequent. Desktop-only plugin,
-            // so a synchronous head read is fine.
-            let pipelineOwned = false;
-            if (created) {
-                try {
-                    const fsPath = (this.app.vault.adapter as any).getFullPath?.(file.path);
-                    if (fsPath) {
-                        const head = require('fs').readFileSync(fsPath, 'utf8').slice(0, 1024);
-                        pipelineOwned = /^conversation_id:/m.test(head);
-                    }
-                } catch {
-                    pipelineOwned = false; // unreadable/racy file: treat as ours
-                }
-            }
-            changes.push({ path: file.path, mtimeMs: file.stat.mtime, created, pipelineOwned }); // Obsidian reports mtime in ms
+            // No provenance probe here any more (2026-09-13): the vault root is
+            // admitted by NAMING (ArtifactRoot.claimedOnly), which does not
+            // depend on the pipeline stamping `conversation_id` — it often does
+            // not (`daily-digest-*.md`, and any note whose CID lookup failed).
+            changes.push({ path: file.path, mtimeMs: file.stat.mtime, created }); // Obsidian reports mtime in ms
             if (!isCurrent()) return;
             const { files, overflow } = collect();
             // Reuse the existing opener — no bespoke workspace logic here.

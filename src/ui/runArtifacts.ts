@@ -29,17 +29,6 @@ export interface ArtifactChange {
      * change, which is the safe default.
      */
     created?: boolean;
-    /**
-     * True when the file carries the BATCH pipeline's provenance marker
-     * (`conversation_id` in frontmatter — the field the ~/Work/llm generators
-     * stamp; 30 of 32 sampled root-level pipeline notes had it, while
-     * agent-authored notes did not). The To-read monitor writes into the same
-     * shared directories while a chat run is live, so a freshly created file
-     * there is not automatically this run's output (2026-09-10: a YouTube
-     * clip note surfaced as "本轮产出"). Callers that cannot read frontmatter
-     * leave it undefined, which keeps run-scoped roots unaffected.
-     */
-    pipelineOwned?: boolean;
 }
 
 /**
@@ -102,6 +91,42 @@ export function extractTouchedPaths(toolName: string, args: unknown, vaultRoot?:
 }
 
 /**
+ * Write-confirmation shapes seen in tool results, e.g.
+ *   written /Users/…/agent-course-example.md 6791
+ *   Saved to notes/x.md
+ *   已写入 AgentOutputs/…/summary.md
+ * Some helpers echo the file they produced even when the tool ARGS never spell
+ * the path out (a script that derives the filename from a title) — that echo is
+ * the only naming evidence available for such a run, and the vault root only
+ * accepts named files.
+ */
+const WRITE_CONFIRMATION_RE = new RegExp(
+    '(?:written|saved|wrote|created|updated|已写入|已保存|写入|保存到|已创建)\\s*[:：]?\\s*["\'`]?([^\\s"\'`()\\[\\]]{1,300}\\.md)\\b',
+    'giu');
+
+/**
+ * Paths named by WRITE CONFIRMATIONS in one tool result. Deliberately narrower
+ * than extractTouchedPaths: tool results also *list* unrelated files (`ls`,
+ * `grep`, directory dumps) and none of those were written by this run.
+ */
+export function extractWriteConfirmations(text: unknown, vaultRoot?: string): string[] {
+    if (typeof text !== 'string' || !text) return [];
+    const found = new Set<string>();
+    const root = (vaultRoot ?? '').replace(/\/+$/, '');
+    for (const match of text.slice(0, MAX_TOOL_TEXT).matchAll(WRITE_CONFIRMATION_RE)) {
+        let p = match[1];
+        if (p.startsWith('~')) continue;
+        if (p.startsWith('/')) {
+            if (!root || !p.startsWith(root + '/')) continue;   // /tmp, other repos
+            p = p.slice(root.length + 1);
+        }
+        const rel = normalizeVaultPath(p);
+        if (rel) found.add(rel);
+    }
+    return [...found];
+}
+
+/**
  * A watched root. `dir` is vault-relative ('' = the vault root itself).
  * Non-recursive roots match only files directly inside them.
  */
@@ -118,6 +143,23 @@ export interface ArtifactRoot {
      * AgentOutputs/ keep the looser "created OR modified" rule.
      */
     createdOnly?: boolean;
+    /**
+     * Shared-NAMESPACE mode: only files THIS run named count — via its tool
+     * args or a write confirmation in a tool result. The vault root gets this
+     * (2026-09-13), because the window rule cannot tell "I wrote this" from:
+     * - "the launchd pipeline wrote this while I happened to be running"
+     *   (`daily-digest-*.md`, `AIHot-Digest-*.md` are monitor output), or
+     * - "the OTHER panel wrote this".
+     * Ownership by naming replaces both heuristics AND the old
+     * `conversation_id` frontmatter probe — pipeline notes that never got that
+     * marker no longer slip through, and the 1KB head read is gone.
+     *
+     * Run-scoped directories (AgentOutputs/) deliberately keep the window rule:
+     * subagent deliverables are named in the parent's briefs by BASENAME only
+     * ("产物写到同目录 x-notes-t2.md"), so a strict naming rule there would
+     * drop the deep-research / lit-review deliverables.
+     */
+    claimedOnly?: boolean;
 }
 
 export interface RunArtifactInput {
@@ -126,6 +168,11 @@ export interface RunArtifactInput {
     roots?: ArtifactRoot[];
     exclusions?: string[];
     cap?: number;
+    /**
+     * Paths THIS run named (tool args ∪ write confirmations in tool results).
+     * Required by `claimedOnly` roots — the vault root accepts nothing else.
+     */
+    claimedPaths?: string[];
     /**
      * Paths claimed by ANOTHER panel's run (extractTouchedPaths over their tool
      * args) — files this run must not claim. The cross-talk fence: vault events
@@ -149,11 +196,10 @@ export interface RunArtifactResult {
 
 /** Default roots: AgentOutputs/ recursive (run-scoped) + vault root *.md non-recursive (shared). */
 export const DEFAULT_ARTIFACT_ROOTS: ArtifactRoot[] = [
+    // Run-scoped directory: window rule (created OR modified inside the run).
     { dir: 'AgentOutputs', recursive: true },
-    // The vault root is shared with everything else (queue files rewritten by
-    // launchd monitors, notes re-saved by Obsidian plugins), so it may only
-    // contribute files the run itself created.
-    { dir: '', recursive: false, createdOnly: true },
+    // Shared namespace: created AND named by this run, nothing else.
+    { dir: '', recursive: false, createdOnly: true, claimedOnly: true },
 ];
 
 /** Default excluded directories (any path segment), mirrors the bounded-scan precedent. */
@@ -212,6 +258,10 @@ export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
     const roots = Array.isArray(input.roots) && input.roots.length > 0 ? input.roots : DEFAULT_ARTIFACT_ROOTS;
     const exclusions = new Set(Array.isArray(input.exclusions) ? input.exclusions : DEFAULT_ARTIFACT_EXCLUSIONS);
     const cap = Number.isFinite(input.cap) && (input.cap as number) >= 0 ? (input.cap as number) : DEFAULT_CAP;
+    const claimed = new Set(
+        (Array.isArray(input.claimedPaths) ? input.claimedPaths : [])
+            .map((p) => normalizeVaultPath(p))
+            .filter((p): p is string => p !== null));
     const excluded = Array.isArray(input.excludePaths) && input.excludePaths.length > 0
         ? new Set(input.excludePaths.map((p) => normalizeVaultPath(p)).filter((p): p is string => p !== null))
         : null;
@@ -230,13 +280,13 @@ export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
         const segments = rel.split('/');
         // The file itself is the last segment; exclusions are DIRECTORY names.
         if (segments.slice(0, -1).some((segment) => exclusions.has(segment))) continue;
-        // A `createdOnly` root (the shared vault root) accepts only files
-        // this run created AND that the batch pipeline did not generate: that
-        // directory is written by the To-read monitor and by Obsidian plugins
-        // while a chat run is live.
+        // Per-root admission: `createdOnly` (shared dirs accept creations
+        // only) and `claimedOnly` (shared NAMESPACE: the run must have named
+        // the file — that is what keeps the launchd pipeline's notes and the
+        // sibling panel's notes out of MY list).
         if (!roots.some((root) => root && isInsideRoot(segments, root)
-            && (!root.createdOnly
-                || (change.created === true && change.pipelineOwned !== true)))) continue;
+            && (!root.createdOnly || change.created === true)
+            && (!root.claimedOnly || claimed.has(rel)))) continue;
         const seen = newestTouch.get(rel);
         if (seen === undefined || change.mtimeMs > seen) newestTouch.set(rel, change.mtimeMs);
     }
