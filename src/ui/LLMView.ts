@@ -817,7 +817,6 @@ private deleteConversation(entry: SessionEntry): void {
         // reference so sibling panels can fence them out of their own windows,
         // and grown by onToolStart below.
         const ownedPaths = new Set<string>();
-        this.plugin.setRunClaims(this.panelId, ownedPaths);
         // Own this run: late callbacks from a superseded run (clear/switch/new
         // session raced a stream event) compare against activeRunId and drop.
         const runId = ++this.runSeq;
@@ -1115,23 +1114,16 @@ private deleteConversation(entry: SessionEntry): void {
         // (2026-09-11 user report). While another run is live, require the path
         // to be one THIS run's tools named; a lone run keeps the old rule, so
         // nothing is lost when tool args are opaque.
-        const collect = (cap?: number) => {
-            // Fence out what a sibling panel named; keep anything I named too
-            // (both panels writing one file → whoever names it keeps it).
-            const exclude = this.plugin.pathsClaimedByOthers(this.panelId)
-                .filter((p) => !ownedPaths.has(p));
-            return filterRunArtifacts({
-                changes,
-                runStartMs,
-                ...(cap !== undefined ? { cap } : {}),
-                // Naming evidence for the shared vault root (it accepts nothing
-                // unnamed) …
-                ...(ownedPaths.size > 0 ? { claimedPaths: [...ownedPaths] } : {}),
-                // … and the fence for the run-scoped directory, where another
-                // panel's concurrent run is the only cross-talk source.
-                ...(exclude.length > 0 ? { excludePaths: exclude } : {}),
-            });
-        };
+        // The ONE rule (design decision 2026-09-14): a file is this run's
+        // output only if this run named it. No windows, no cross-panel fence —
+        // vault events carry no owner, and every inference beyond naming has
+        // produced either misses or fabricated paths.
+        const collect = (cap?: number) => filterRunArtifacts({
+            changes,
+            runStartMs,
+            ...(cap !== undefined ? { cap } : {}),
+            ...(ownedPaths.size > 0 ? { claimedPaths: [...ownedPaths] } : {}),
+        });
         const changes: ArtifactChange[] = [];
         // `created` must survive into the change record: shared roots (the
         // vault root) only accept files this run created, so a create and a

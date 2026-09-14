@@ -47,7 +47,23 @@ function check(name, cond, detail) {
 
 const T0 = 1_000_000;            // runStartMs
 const at = (ms) => T0 + ms;
-const run = (changes, extra = {}) => filterRunArtifacts({ changes, runStartMs: T0, ...extra });
+/**
+ * Default harness run: a run that NAMED every file it touched (the ordinary
+ * case). filterRunArtifacts admits only named files now, so naming cases pass
+ * their own `claimedPaths` — including `[]` for "named nothing".
+ */
+const run = (changes, extra = {}) => {
+    const { claimedPaths, ...rest } = extra;
+    return filterRunArtifacts({
+        changes,
+        runStartMs: T0,
+        // Default: named everything it touched. Pass claimedPaths (e.g. []) to
+        // test the "named nothing" side.
+        // Null-safe: the garbage-input case feeds junk entries on purpose.
+        claimedPaths: claimedPaths ?? changes.map((c) => (c && typeof c === 'object' ? c.path : '')),
+        ...rest,
+    });
+};
 /** A run that NAMED these paths (tool args / write confirmations). */
 const claim = (...paths) => ({ claimedPaths: paths });
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -106,8 +122,7 @@ check('dedupe-path', eq(
 check('mtime-ascending', eq(
     run([{ path: 'AgentOutputs/2026-09-10-run/deep/third.md', mtimeMs: at(30) },
          { path: 'plan.md', mtimeMs: at(10), created: true },
-         { path: 'AgentOutputs/second.md', mtimeMs: at(20) }],
-        claim('plan.md')).files,
+         { path: 'AgentOutputs/second.md', mtimeMs: at(20) }]).files,
     ['plan.md', 'AgentOutputs/second.md', 'AgentOutputs/2026-09-10-run/deep/third.md']));
 
 // ⑧ empty / garbage input: empty result, never throws
@@ -140,9 +155,9 @@ check('root-created-and-named-accepted', eq(
         claim('2026-09-10-dated-note.md')).files,
     ['2026-09-10-dated-note.md']));
 check('root-created-but-unnamed-rejected', eq(
-    run([{ path: 'daily-digest-2026-09-12.md', mtimeMs: at(1), created: true }]).files, []));
+    run([{ path: 'daily-digest-2026-09-12.md', mtimeMs: at(1), created: true }], { claimedPaths: [] }).files, []));
 check('root-unnamed-other-panel-note-rejected', eq(
-    run([{ path: 'agent-course-example.md', mtimeMs: at(1), created: true }]).files, []));
+    run([{ path: 'agent-course-example.md', mtimeMs: at(1), created: true }], { claimedPaths: [] }).files, []));
 check('root-named-but-modified-rejected', eq(
     run([{ path: 'To-read.md', mtimeMs: at(1), created: false }], claim('To-read.md')).files, []));
 check('root-named-but-created-undefined-rejected', eq(
@@ -178,11 +193,10 @@ check('defaults-shape',
     DEFAULT_ARTIFACT_ROOTS.length === 2 && DEFAULT_ARTIFACT_ROOTS[0].dir === 'AgentOutputs'
         && DEFAULT_ARTIFACT_ROOTS[0].recursive === true
         && DEFAULT_ARTIFACT_ROOTS[1].dir === '' && DEFAULT_ARTIFACT_ROOTS[1].recursive === false
-        // the shared vault root must stay created-only AND naming-gated
+        // The shared vault root must stay created-only; naming is required of
+        // EVERY root now (allow-list), so no per-root flag exists any more.
         && DEFAULT_ARTIFACT_ROOTS[1].createdOnly === true
-        && DEFAULT_ARTIFACT_ROOTS[1].claimedOnly === true
-        // …while the run-scoped directory is NOT naming-gated (basename briefs)
-        && DEFAULT_ARTIFACT_ROOTS[0].claimedOnly !== true);
+        && DEFAULT_ARTIFACT_ROOTS.every((r) => r.claimedOnly === undefined));
 
 // ---------------------------------------------------------------------------
 // mergeArtifactLists — the SessionStore union (task card 历史会话保留产出清单)
@@ -337,25 +351,23 @@ check('paired-garbage-safe', eq(
     [extractPairedClaims(null, null), extractPairedClaims({}, ''), extractPairedClaims('x/y', undefined)],
     [[], [], []]));
 
-// ⑭ cross-talk fence — a sibling panel's claimed paths are dropped, everything
-// else keeps the window rule (no artifact is lost just because nobody named it).
-check('exclude-drops-sibling-claim', eq(
-    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1) },
-         { path: 'AgentOutputs/theirs.md', mtimeMs: at(2) }],
-        { excludePaths: ['AgentOutputs/theirs.md'] }).files,
+// ⑭ allow-list (design decision 2026-09-14): ONLY what this run named counts.
+// The cross-panel fence and every window-based inference are gone — an unnamed
+// file is simply absent (honest incompleteness) instead of mis-attributed.
+check('allowlist-named-accepted', eq(
+    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1) }], claim('AgentOutputs/mine.md')).files,
     ['AgentOutputs/mine.md']));
-check('exclude-normalizes-input', eq(
-    run([{ path: 'AgentOutputs/theirs.md', mtimeMs: at(1) }],
-        { excludePaths: ['./AgentOutputs/theirs.md'] }).files, []));
-check('exclude-absent-keeps-window-rule', eq(
-    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1) },
-         { path: 'AgentOutputs/other.md', mtimeMs: at(2) }]).files,
-    ['AgentOutputs/mine.md', 'AgentOutputs/other.md']));
-check('exclude-empty-list-is-ignored', eq(
-    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1) }], { excludePaths: [] }).files,
+check('allowlist-unnamed-rejected', eq(
+    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1) }], { claimedPaths: [] }).files, []));
+check('allowlist-unnamed-sibling-note-rejected', eq(
+    run([{ path: 'AgentOutputs/2026-09-14-sample-v3/chunk0.md', mtimeMs: at(1) }], { claimedPaths: [] }).files, []));
+check('allowlist-unnamed-modification-rejected', eq(
+    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1), created: false }], { claimedPaths: [] }).files, []));
+check('allowlist-named-outside-roots-rejected', eq(
+    run([{ path: 'wiki/x.md', mtimeMs: at(1) }], claim('wiki/x.md')).files, []));
+check('allowlist-normalizes-claims', eq(
+    run([{ path: 'AgentOutputs/mine.md', mtimeMs: at(1) }], claim('./AgentOutputs/mine.md')).files,
     ['AgentOutputs/mine.md']));
-check('exclude-outside-roots-is-harmless', eq(
-    run([{ path: 'wiki/x.md', mtimeMs: at(1) }], { excludePaths: ['wiki/x.md'] }).files, []));
 
 console.log(results.join('\n'));
 console.log(`cases=${passed + failed} passed=${passed} failed=${failed}`);

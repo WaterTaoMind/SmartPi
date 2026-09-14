@@ -298,23 +298,6 @@ export interface ArtifactRoot {
      * AgentOutputs/ keep the looser "created OR modified" rule.
      */
     createdOnly?: boolean;
-    /**
-     * Shared-NAMESPACE mode: only files THIS run named count — via its tool
-     * args or a write confirmation in a tool result. The vault root gets this
-     * (2026-09-13), because the window rule cannot tell "I wrote this" from:
-     * - "the launchd pipeline wrote this while I happened to be running"
-     *   (`daily-digest-*.md`, `AIHot-Digest-*.md` are monitor output), or
-     * - "the OTHER panel wrote this".
-     * Ownership by naming replaces both heuristics AND the old
-     * `conversation_id` frontmatter probe — pipeline notes that never got that
-     * marker no longer slip through, and the 1KB head read is gone.
-     *
-     * Run-scoped directories (AgentOutputs/) deliberately keep the window rule:
-     * subagent deliverables are named in the parent's briefs by BASENAME only
-     * ("产物写到同目录 x-notes-t2.md"), so a strict naming rule there would
-     * drop the deep-research / lit-review deliverables.
-     */
-    claimedOnly?: boolean;
 }
 
 export interface RunArtifactInput {
@@ -324,22 +307,24 @@ export interface RunArtifactInput {
     exclusions?: string[];
     cap?: number;
     /**
-     * Paths THIS run named (tool args ∪ write confirmations in tool results).
-     * Required by `claimedOnly` roots — the vault root accepts nothing else.
+     * THE ownership rule (2026-09-14, design decision): a file counts only when
+     * THIS run named it — in its tool args, in a write confirmation / product
+     * manifest in its own tool results, or via a paired directory+basename.
+     *
+     * Why naming instead of windows + cross-panel exclusion: Obsidian's vault
+     * events carry no owner, so every "which run wrote this?" answer has to be
+     * inferred from model-generated text. Four incidents (09-11 … 09-14) produced
+     * four different text shapes, and the inference rules grew with them — the
+     * last one even FABRICATED paths (`AgentOutputs/nchunk1.md`). An allow-list
+     * cannot lie: an unnamed file is simply absent (honest incompleteness) while
+     * a mis-inferred file would be a false claim in the conversation record —
+     * and every cross-panel fence, claim registry and exclusion became
+     * unnecessary with it.
+     *
+     * Residual (documented, not chased): a sibling that itself names my files
+     * (e.g. lists my output directory) will still see them.
      */
     claimedPaths?: string[];
-    /**
-     * Paths claimed by ANOTHER panel's run (extractTouchedPaths over their tool
-     * args) — files this run must not claim. The cross-talk fence: vault events
-     * are global, so with two panels running, my window also contains the other
-     * panel's writes (2026-09-11: `example-performance-note.md` showed up in
-     * the wrong conversation AND in its persisted record).
-     *
-     * Exclusion beats a "require ownership" gate: it is deterministic (no
-     * dependence on which run finishes first) and it never drops a file no
-     * run named — those keep the window-based rule.
-     */
-    excludePaths?: string[];
 }
 
 export interface RunArtifactResult {
@@ -350,11 +335,12 @@ export interface RunArtifactResult {
 }
 
 /** Default roots: AgentOutputs/ recursive (run-scoped) + vault root *.md non-recursive (shared). */
+/** Default roots: AgentOutputs/ recursive (run-scoped) + vault root *.md. */
 export const DEFAULT_ARTIFACT_ROOTS: ArtifactRoot[] = [
-    // Run-scoped directory: window rule (created OR modified inside the run).
     { dir: 'AgentOutputs', recursive: true },
-    // Shared namespace: created AND named by this run, nothing else.
-    { dir: '', recursive: false, createdOnly: true, claimedOnly: true },
+    // The vault root is shared with the queue monitors, the nightly router and
+    // other panels, so there only files this run CREATED count at all.
+    { dir: '', recursive: false, createdOnly: true },
 ];
 
 /** Default excluded directories (any path segment), mirrors the bounded-scan precedent. */
@@ -415,11 +401,10 @@ export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
     const cap = Number.isFinite(input.cap) && (input.cap as number) >= 0 ? (input.cap as number) : DEFAULT_CAP;
     const claimed = new Set(
         (Array.isArray(input.claimedPaths) ? input.claimedPaths : [])
+            .filter((p): p is string => typeof p === 'string')
             .map((p) => normalizeVaultPath(p))
             .filter((p): p is string => p !== null));
-    const excluded = Array.isArray(input.excludePaths) && input.excludePaths.length > 0
-        ? new Set(input.excludePaths.map((p) => normalizeVaultPath(p)).filter((p): p is string => p !== null))
-        : null;
+
 
     // path -> newest mtime seen for it (dedupe keeps the freshest touch).
     const newestTouch = new Map<string, number>();
@@ -429,19 +414,15 @@ export function filterRunArtifacts(input: RunArtifactInput): RunArtifactResult {
         const rel = normalizeVaultPath(change.path);
         if (!rel) continue;
         if (!rel.toLowerCase().endsWith('.md')) continue;
-        // Cross-talk fence (multi-panel): a file another panel's run named is
-        // theirs, not mine.
-        if (excluded && excluded.has(rel)) continue;
+        // Allow-list: only what this run named (see RunArtifactInput.claimedPaths).
+        if (!claimed.has(rel)) continue;
         const segments = rel.split('/');
         // The file itself is the last segment; exclusions are DIRECTORY names.
         if (segments.slice(0, -1).some((segment) => exclusions.has(segment))) continue;
-        // Per-root admission: `createdOnly` (shared dirs accept creations
-        // only) and `claimedOnly` (shared NAMESPACE: the run must have named
-        // the file — that is what keeps the launchd pipeline's notes and the
-        // sibling panel's notes out of MY list).
+        // Per-root admission: the file must live in a root AND (for shared
+        // dirs like the vault root) have been CREATED by this run.
         if (!roots.some((root) => root && isInsideRoot(segments, root)
-            && (!root.createdOnly || change.created === true)
-            && (!root.claimedOnly || claimed.has(rel)))) continue;
+            && (!root.createdOnly || change.created === true))) continue;
         const seen = newestTouch.get(rel);
         if (seen === undefined || change.mtimeMs > seen) newestTouch.set(rel, change.mtimeMs);
     }
