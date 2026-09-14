@@ -382,16 +382,19 @@ export class LLMPlugin extends Plugin {
     }
 
     /**
-     * Ribbon entry: one click, one panel — unless the active panel is still
-     * empty (no messages and no typed prompt), in which case it is revealed
-     * instead, so a double click cannot stack blank tabs.
+     * Ribbon entry: ONE CLICK, ONE PANEL — always.
+     *
+     * History (why this is unconditional): the original `activateView()`
+     * detached and recreated the view, so a ribbon click "always opened a
+     * panel"; the multi-panel work turned that into reveal-only (killing the
+     * other panel's run), and the first "make it create again" pass added an
+     * empty-panel guard ("focus instead when the active panel has no
+     * messages"). That guard silently broke the promise whenever the current
+     * panel happened to be blank (2026-09-14 user report: "点图标不再弹出新面板").
+     * Stray blank tabs are the user's call to make — no thresholds, no
+     * smartness here (same stance as the no-warning policy).
      */
     async openPanelFromRibbon(): Promise<void> {
-        const view = this.activePanelView();
-        if (view && !view.hasConversation()) {
-            const leaf = this.activeLlmLeaf();
-            if (leaf) { this.app.workspace.revealLeaf(leaf); return; }
-        }
         await this.openNewPanel();
     }
 

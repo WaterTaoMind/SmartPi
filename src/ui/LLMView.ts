@@ -126,11 +126,6 @@ export class LLMView extends ItemView {
         return 'bot';
     }
 
-    /** Does this panel hold a conversation yet? (Ribbon's empty-panel guard.) */
-    hasConversation(): boolean {
-        return this.chatHistory.getMessages().length > 0;
-    }
-
     async onClose() {
         // Drop the panel's document-level Escape listener when the view goes away.
         this.conversationPanel?.hide();
