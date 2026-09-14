@@ -186,6 +186,102 @@ export function extractProductManifests(text: unknown, vaultRoot?: string): stri
 }
 
 /**
+ * Base names mentioned anywhere in a tool result (a listing line, an aggregate
+ * line, a summary). Deliberately basename-only: a result that carries a full
+ * path is handled by the path extractors above.
+ */
+const BARE_MD_RE = /(?:^|[^A-Za-z0-9_@./\-])([A-Za-z0-9_@.\-]{1,120}\.md)(?=[^A-Za-z0-9_@./\-]|$)/gmu;
+
+/** Directory-shaped tokens inside tool ARGS text. The optional leading slash
+ *  matters: without it an absolute path loses its root marker and `/tmp/x`
+ *  would look like the vault-relative `tmp/x`. */
+const DIR_TOKEN_RE = /\/?[A-Za-z0-9_@.\-]+(?:\/[A-Za-z0-9_@.\-]+)*\//gu;
+
+/** Collect every string value (recursively) with a total-length budget. */
+function collectStrings(value: unknown, budget = MAX_TOOL_TEXT): string[] {
+    const out: string[] = [];
+    let left = budget;
+    const walk = (v: unknown): void => {
+        if (left <= 0) return;
+        if (typeof v === 'string') { out.push(v.slice(0, left)); left -= v.length; return; }
+        if (v === null || typeof v !== 'object') return;
+        for (const child of Object.values(v as Record<string, unknown>)) walk(child);
+    };
+    walk(value);
+    return out;
+}
+
+/**
+ * PAIRED claims: a single tool call that names a DIRECTORY and some bare `.md`
+ * basenames — in its result (a listing it ran) or in its own args (a brief that
+ * tells a subagent where to write, e.g. "目录 AgentOutputs/run-x/（文件名
+ * chunk_a.md、chunk_b.md）"). Together they reconstruct the full vault path of
+ * files the call produced or inventoried — the shape that carries SUBAGENT
+ * products, which the host never sees directly.
+ *
+ * Evidence (live probe, 2026-09-14): the parent's fan-out does exactly this —
+ *   args:   bash('ls -l AgentOutputs/<run-dir>/')
+ *   result: total 16 / -rw-r--r--@ … 24893 … chunk0.md / -rw-r--r--@ … chunk1.md
+ * The sibling panel never names that directory, so these synthesized claims are
+ * what let the cross-talk fence exclude the files from IT (2026-09-14 re-run:
+ * without them both panels listed all 20 chunks of the Rauch run).
+ *
+ * Pairing is per tool call (args and result of the SAME call), so an unrelated
+ * directory mentioned elsewhere in the transcript cannot absorb a listing.
+ */
+export function extractPairedClaims(args: unknown, result: unknown, vaultRoot?: string): string[] {
+    const argText = collectStrings(args).join('\n');
+    const resText = collectStrings(result).join('\n');
+    if (!argText || !resText) return [];
+    const root = (vaultRoot ?? '').replace(/\/+$/, '');
+
+    const dirs = new Set<string>();
+    for (const token of argText.match(DIR_TOKEN_RE) ?? []) {
+        let p = token.replace(/\/+$/, '');
+        if (p.startsWith('~')) continue;
+        // A file token used as a directory prefix ("…/run-y/a.md") contributes
+        // its parent instead of inventing "a.md/a.md".
+        if (/\.md$/i.test(p)) p = p.slice(0, p.lastIndexOf('/'));
+        if (!p) continue;
+        // Absolute paths reach us WITHOUT their leading '/' once tokenized
+        // ("Users/…/md/AgentOutputs/x"), so cut at the vault root wherever it
+        // appears; a token that merely starts with '/' must contain it.
+        if (root && p.includes(root + '/')) {
+            p = p.slice(p.indexOf(root + '/') + root.length + 1);
+        } else if (p.startsWith('/') || (root && p.includes('/' + root + '/'))) {
+            continue;                                    // outside the vault
+        }
+        const rel = normalizeVaultPath(p);
+        if (rel) dirs.add(rel);
+    }
+    if (dirs.size === 0) return [];
+
+    const names = new Set<string>();
+    // Names come from the result (a listing) OR from the args themselves (a
+    // brief that spells the directory and the file names separately — the
+    // 2026-09-14 e2e showed one parent doing exactly that, and the fence could
+    // not resolve its files without this half).
+    for (const text of [resText, argText]) {
+        for (const match of text.matchAll(BARE_MD_RE)) {
+            const name = match[1];
+            // A name carrying a directory is a path, not a bare basename.
+            if (!name || name.includes('/')) continue;
+            names.add(name);
+        }
+    }
+    if (names.size === 0 || dirs.size * names.size > 400) return [];
+
+    const out: string[] = [];
+    for (const dir of dirs) {
+        for (const name of names) {
+            const rel = normalizeVaultPath(`${dir}/${name}`);
+            if (rel) out.push(rel);
+        }
+    }
+    return [...new Set(out)];
+}
+
+/**
  * A watched root. `dir` is vault-relative ('' = the vault root itself).
  * Non-recursive roots match only files directly inside them.
  */

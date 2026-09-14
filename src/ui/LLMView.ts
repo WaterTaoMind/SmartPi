@@ -1,7 +1,7 @@
 import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App, TFile, TAbstractFile } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
 import { toolLabel } from './toolPresentation';
-import { ArtifactChange, ARTIFACT_STORE_CAP, extractProductManifests, extractTouchedPaths, extractWriteConfirmations, filterRunArtifacts, RunArtifactResult } from './runArtifacts';
+import { ArtifactChange, ARTIFACT_STORE_CAP, extractPairedClaims, extractProductManifests, extractTouchedPaths, extractWriteConfirmations, filterRunArtifacts, RunArtifactResult } from './runArtifacts';
 import { AgentBackend, LLMRequest, RequestState, QueueState, StallWarningInfo, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
 import { ChatHistory } from './components/ChatHistory';
@@ -859,6 +859,10 @@ private deleteConversation(entry: SessionEntry): void {
             // end line only carries toolCallId, so pair via this map (the
             // reason tool_execution_end needed toolCallId threaded through).
             const toolLabels = new Map<string, string>();
+            // Raw args per tool-call id: onToolEnd pairs them with the result to
+            // reconstruct full paths from "dir in args + basenames in result"
+            // (the shape that carries SUBAGENT products — 2026-09-14).
+            const toolArgsById = new Map<string, unknown>();
             if (concise) {
                 // Immediate liveness cue: the card never renders as an empty
                 // shell while waiting for the first token or tool call.
@@ -907,6 +911,7 @@ private deleteConversation(entry: SessionEntry): void {
                     // Ownership bookkeeping (display shaping stays in
                     // toolPresentation): remember every path this run mentions.
                     for (const p of extractTouchedPaths(toolName, args, this.vaultPath())) ownedPaths.add(p);
+                    if (toolCallId) toolArgsById.set(toolCallId, args);
                     if (concise) {
                         toolCount++;
                         this.chatHistory.updateRunStatus(streamingEl!, `${this.statusTag()} ⚙ ${label} · 第 ${toolCount} 步…`);
@@ -926,6 +931,14 @@ private deleteConversation(entry: SessionEntry): void {
                     // (2026-09-14 incident: the fence was blind to exactly this).
                     for (const p of extractWriteConfirmations(result, this.vaultPath())) ownedPaths.add(p);
                     for (const p of extractProductManifests(result, this.vaultPath())) ownedPaths.add(p);
+                    // Evidence #4: THIS call's args named a directory and its own
+                    // result listed bare basenames → the pair reconstructs the
+                    // full paths (the fan-out / ls -l shape).
+                    const callArgs = toolCallId ? toolArgsById.get(toolCallId) : undefined;
+                    if (callArgs !== undefined) {
+                        for (const p of extractPairedClaims(callArgs, result, this.vaultPath())) ownedPaths.add(p);
+                        if (toolCallId) toolArgsById.delete(toolCallId);
+                    }
                     if (!isCurrent()) return;
                     if (!concise) {
                         const label = (toolCallId && toolLabels.get(toolCallId)) || toolLabel(toolName, undefined);

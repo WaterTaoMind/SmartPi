@@ -33,7 +33,7 @@ await build({
     outfile: bundlePath,
     logLevel: 'silent',
 });
-const { filterRunArtifacts, mergeArtifactLists, extractTouchedPaths, extractWriteConfirmations, extractProductManifests, ARTIFACT_STORE_CAP,
+const { filterRunArtifacts, mergeArtifactLists, extractTouchedPaths, extractWriteConfirmations, extractProductManifests, extractPairedClaims, ARTIFACT_STORE_CAP,
     DEFAULT_ARTIFACT_ROOTS, DEFAULT_ARTIFACT_EXCLUSIONS } =
     createRequire(bundlePath)(bundlePath);
 
@@ -297,6 +297,45 @@ check('manifest-outside-vault-rejected', eq(
     extractProductManifests('/tmp/scratch.md 12 bytes', '/Users/demo/example-vault'), []));
 check('manifest-garbage-safe', eq(
     [extractProductManifests(null), extractProductManifests(42), extractProductManifests('')], [[], [], []]));
+
+// ⑬d paired claims — args name a DIRECTORY, the SAME call's result lists bare
+// basenames: the shape that carries subagent products (live probe 2026-09-14).
+check('paired-dir-in-args-basenames-in-result', eq(
+    extractPairedClaims(
+        { code: "h = await bash('ls -l AgentOutputs/run-x/')\nprint(h)" },
+        // NOTE: real newlines in the fixture — the listing parser needs the
+        // separator between a name and the next line.
+        { content: [{ type: 'text', text: 'total 16\n-rw-r--r--@ 1 u staff 24893 Sep 13 23:10 chunk0.md\n-rw-r--r--@ 1 u staff 9 Sep 13 23:11 chunk1.md\n' }] },
+        '/Users/demo/example-vault'),
+    ['AgentOutputs/run-x/chunk0.md', 'AgentOutputs/run-x/chunk1.md']));
+// Both halves may live in the ARGS: a brief that names the directory and the
+// files separately is how a fan-out tells its readers where to write.
+check('paired-dir-and-names-both-in-args', eq(
+    extractPairedClaims(
+        { task: '写两个文件到目录 AgentOutputs/run-z/（文件名 chunk_a.md、chunk_b.md，各一行内容）' },
+        { content: [{ type: 'text', text: 'spawned ok' }] },
+        '/Users/demo/example-vault'),
+    ['AgentOutputs/run-z/chunk_a.md', 'AgentOutputs/run-z/chunk_b.md']));
+check('paired-absolute-args-dir', eq(
+    extractPairedClaims(
+        "open('/Users/demo/example-vault/AgentOutputs/run-y/a.md','w')",
+        'a.md b.md',
+        '/Users/demo/example-vault'),
+    ['AgentOutputs/run-y/a.md', 'AgentOutputs/run-y/b.md']));
+// Negative: no directory in args → nothing to pair (a bare listing stays ignored)
+check('paired-no-dir-in-args', eq(
+    extractPairedClaims({ code: 'print(open("notes.md").read())' }, 'chunk0.md chunk1.md',
+        '/Users/demo/example-vault'), []));
+// Negative: no bare basenames in result → nothing to pair
+check('paired-no-basenames-in-result', eq(
+    extractPairedClaims({ code: "bash('ls -l AgentOutputs/run-x/')" }, 'total 16',
+        '/Users/demo/example-vault'), []));
+// Negative: paths outside the vault never become a dir claim
+check('paired-outside-vault', eq(
+    extractPairedClaims({ code: "bash('ls -l /tmp/scratch/')" }, 'a.md', '/Users/demo/example-vault'), []));
+check('paired-garbage-safe', eq(
+    [extractPairedClaims(null, null), extractPairedClaims({}, ''), extractPairedClaims('x/y', undefined)],
+    [[], [], []]));
 
 // ⑭ cross-talk fence — a sibling panel's claimed paths are dropped, everything
 // else keeps the window rule (no artifact is lost just because nobody named it).
