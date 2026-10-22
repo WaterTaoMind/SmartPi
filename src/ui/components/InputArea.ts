@@ -69,7 +69,7 @@ export class InputArea {
             cls: 'llm-unified-prompt-input',
             attr: {
                 rows: '2',
-                placeholder: 'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note / /命令)'
+                placeholder: 'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note 引用 / @note:full 全文 · /命令)'
             }
         });
 
@@ -340,7 +340,7 @@ export class InputArea {
             this.sendButton.classList.remove('llm-button-processing');
             this.modeToggleEl.style.display = 'none';
             this.promptInput.setAttribute('placeholder',
-                'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note / /命令)');
+                'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note 引用 / @note:full 全文 · /命令)');
             this.statusEl.empty();
         }
     }

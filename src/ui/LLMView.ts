@@ -13,6 +13,7 @@ import { ModelPickerModal, ThinkingLevelPickerModal, noticeModelSwitched } from 
 import { AgentModelInfo, AgentThinkingLevel } from '../core/types';
 import { SessionIndex } from '../sessions/SessionIndex';
 import { friendlyAgentError } from '../utils/agentErrors';
+import { hasClipboardMention, hasNoteMention, NoteSource, resolveMentions } from '../core/noteContext';
 import * as fs from 'fs';
 
 /**
@@ -725,30 +726,31 @@ private deleteConversation(entry: SessionEntry): void {
         let prompt = this.inputArea.getPromptValue().trim();
         if (!prompt) return;
 
-        // Inline @note / @clipboard replacement (self-contained, no external service)
-        if (/@note\b/i.test(prompt)) {
-            const noteContent = await this.readCurrentNote();
-            if (noteContent === null) {
-                new Notice('No active note found for @note');
+        // @note → reference card (identity + metadata + summary), @note:full →
+        // explicit full body, @clipboard → full clipboard. Read sources only
+        // when the prompt actually mentions them; expansion is pure logic in
+        // src/core/noteContext.ts (offline-tested).
+        let note: NoteSource | null = null;
+        let clipboard: string | null = null;
+        if (hasNoteMention(prompt)) {
+            note = await this.readActiveNoteSource();
+            if (!note) {
+                new Notice('No active markdown note for @note');
                 return;
             }
-            prompt = prompt.replace(/@note\b/gi, noteContent);
         }
-        if (/@clipboard\b/i.test(prompt)) {
-            const clipboardContent = await this.readClipboard();
-            if (clipboardContent === null) {
-                new Notice('No text found in clipboard for @clipboard');
-                return;
-            }
-            prompt = prompt.replace(/@clipboard\b/gi, clipboardContent);
+        if (hasClipboardMention(prompt)) {
+            clipboard = await this.readClipboard();
+            if (clipboard === null) return; // readClipboard already reported why
         }
+        const { agentText, displayText } = resolveMentions(prompt, { note, clipboard });
 
         if (this.llmService.isBusy()) {
             // Agent running: deliver per the picker (⚡插话 / 📌排队)
             const behavior = quickQueue ? 'followUp' : this.inputArea.getMode();
-            await this.enqueueMessage(prompt, behavior);
+            await this.enqueueMessage(agentText, displayText, behavior);
         } else {
-            await this.startNewRun(prompt);
+            await this.startNewRun(agentText, displayText);
         }
     }
 
@@ -761,7 +763,7 @@ private deleteConversation(entry: SessionEntry): void {
      * callbacks tied to the first request, so a queued message never
      * overwrites them).
      */
-    private async enqueueMessage(prompt: string, behavior: 'steer' | 'followUp') {
+    private async enqueueMessage(prompt: string, displayText: string, behavior: 'steer' | 'followUp') {
         // pi's steer/follow_up refuse slash extension commands (they cannot
         // be queued - protocol); catch that BEFORE painting a queued bubble
         // so the user is not told "已排队" for a message that gets dropped.
@@ -773,7 +775,9 @@ private deleteConversation(entry: SessionEntry): void {
         this.chatHistory.addMessage({
             id: `user-${Date.now()}`,
             type: 'user',
-            content: `${marker}：${prompt}`,
+            // Bubble shows what the USER typed (📄 title / 📋 clipboard),
+            // the agent still receives the expanded text.
+            content: `${marker}：${displayText}`,
             timestamp: new Date()
         });
         this.inputArea.setPromptValue('');
@@ -802,7 +806,7 @@ private deleteConversation(entry: SessionEntry): void {
         });
     }
 
-    private async startNewRun(prompt: string) {
+    private async startNewRun(prompt: string, displayText: string = prompt) {
         let streamingEl: HTMLElement | null = null;
         // Deliverable C: vault listeners for the live output list, torn down
         // in `finally` so collection never outlives the run (增量、非轮询).
@@ -825,11 +829,11 @@ private deleteConversation(entry: SessionEntry): void {
             this.currentAbortController = new AbortController();
             this.setLoading(true);
 
-            // User message
+            // User message (display only — the agent receives `prompt`)
             this.chatHistory.addMessage({
                 id: `user-${Date.now()}`,
                 type: 'user',
-                content: prompt,
+                content: displayText,
                 timestamp: new Date()
             });
             // Clear the input immediately so the user sees the send took effect
@@ -1392,16 +1396,33 @@ private async handleDialogRequest(req: any): Promise<any> {
         this.app.workspace.openLinkText(notePath, '');
     }
 
-    private async readCurrentNote(): Promise<string | null> {
+    /**
+     * Source for `@note` / `@note:full`.
+     *
+     * Prefers the ACTIVE MarkdownView's editor buffer over `vault.read` when
+     * the view is showing the active file — unsaved edits are then visible.
+     * Frontmatter comes from the metadata cache (the same source Obsidian's
+     * properties pane uses). Returns null for non-markdown / no active file;
+     * the caller decides how to tell the user.
+     */
+    private async readActiveNoteSource(): Promise<NoteSource | null> {
+        const activeFile = this.app.workspace.getActiveFile();
+        if (!activeFile || activeFile.extension !== 'md') return null;
         try {
-            const activeFile = this.app.workspace.getActiveFile();
-            if (!activeFile) {
-                throw new Error('No active note found');
-            }
-            return await this.app.vault.read(activeFile);
+            const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+            const content = view && view.file === activeFile
+                ? view.editor.getValue()
+                : await this.app.vault.read(activeFile);
+            const frontmatter = this.app.metadataCache.getFileCache(activeFile)?.frontmatter ?? {};
+            return {
+                path: activeFile.path,
+                basename: activeFile.basename,
+                content,
+                frontmatter,
+                mtime: activeFile.stat?.mtime,
+            };
         } catch (error) {
-            console.error('Failed to read current note:', error);
-            new Notice('Failed to read current note. Please make sure a note is open.');
+            console.error('Failed to read active note:', error);
             return null;
         }
     }
