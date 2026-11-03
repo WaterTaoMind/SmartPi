@@ -14,7 +14,20 @@ import { AgentModelInfo, AgentThinkingLevel } from '../core/types';
 import { SessionIndex } from '../sessions/SessionIndex';
 import { friendlyAgentError } from '../utils/agentErrors';
 import { hasClipboardMention, hasNoteMention, NoteSource, resolveMentions } from '../core/noteContext';
+import { DECISION_ESCALATE_MS, decideNotify, NotifyContext, NotifyKind, shouldEscalateDecision } from './notificationPolicy';
+import { TaskSnapshot } from './taskBoard';
 import * as fs from 'fs';
+
+/**
+ * Electron `Notification` objects are garbage-collected unless the host holds
+ * a reference — a collected notification never fires its 'click' handler
+ * (this is why the old one-liner "worked until it didn't"). Module-level so
+ * the set survives per-view churn; entries leave on click/close.
+ */
+const liveNotifications = new Set<any>();
+
+/** Decision cards re-ping at most once every 30s of checks (cheap tick). */
+const DECISION_WATCH_INTERVAL_MS = 30_000;
 
 /**
  * SmartPi chat surface — Pi-only.
@@ -61,6 +74,38 @@ export class LLMView extends ItemView {
     private connectingPoll?: number;
     /** Guards startNewSession against re-entry (＋ is no longer modal-gated). */
     private newSessionInFlight = false;
+
+    // ------------------------------------------------------------------
+    // Run bookkeeping for the task board (status bar + Modal, 2026-11-03).
+    // Everything here is IN-MEMORY: getTaskSnapshot() is called once per
+    // second by the status bar, so it must never issue RPC or read disk.
+    // ------------------------------------------------------------------
+    /** Wall clock of the in-flight run (null when idle). */
+    private runStartedAt: number | null = null;
+    /** Last tool label rendered for this run — the Modal's 当前工具. */
+    private currentToolLabel: string | null = null;
+    /** When the current decision card opened (null = nothing pending). */
+    private pendingDialogSince: number | null = null;
+    /** steering + followUp lengths from the last queue callback. */
+    private queuedCount = 0;
+    /** When the last run landed (success, failure or abort). */
+    private lastFinishedAt: number | null = null;
+    /** Files this run's naming evidence admitted (see startRunArtifactCollector). */
+    private runArtifactCount = 0;
+    /**
+     * Conversation name cache. conversationLabel() scans session heads on
+     * disk, so the 1s snapshot path reads this instead (refreshed at run
+     * start and whenever the tab title is refreshed).
+     */
+    private cachedLabel = '';
+    /** One-shot latch: the 5-minute decision reminder fires at most once. */
+    private decisionEscalated = false;
+    /**
+     * Resolvers that settle a waiting dialog with `{cancelled:true}` when the
+     * panel closes. Without them the run awaits a card nobody can reach and
+     * hangs forever (task card 代决记录 5).
+     */
+    private pendingDialogCancels = new Set<(response: unknown) => void>();
 
     constructor(leaf: WorkspaceLeaf, plugin: LLMPlugin) {
         super(leaf);
@@ -112,6 +157,9 @@ export class LLMView extends ItemView {
      */
     private refreshTabTitle(): void {
         const label = this.conversationLabel();
+        // Cache for the in-memory task snapshot (this is the one place the
+        // label is recomputed from disk — see getTaskSnapshot).
+        this.cachedLabel = label;
         if (label === this.displayName) return;
         this.displayName = label;
         try { this.app.workspace.trigger('layout-change'); } catch { /* cosmetic */ }
@@ -131,6 +179,21 @@ export class LLMView extends ItemView {
         // Drop the panel's document-level Escape listener when the view goes away.
         this.conversationPanel?.hide();
         this.inputArea?.destroy(); // body-level slash popup
+        // A decision card cannot be answered from a closed tab. Settle every
+        // waiting dialog as {cancelled:true} BEFORE invalidating the run, or
+        // the agent awaits a card nobody can reach (task card 代决记录 5).
+        this.cancelPendingDialogs();
+        // Freeze this panel's last known state for the task board. Taken
+        // BEFORE invalidateRun() on purpose: after it isCurrent() is false and
+        // a detached run's tool events no longer update the bookkeeping — the
+        // row shows "last known state" while `busy` is overlaid live from
+        // service.isBusy() (getTaskBoardRows). Deliberately frozen, not revived.
+        this.plugin.cacheClosedPanelSnapshot({
+            ...this.getTaskSnapshot(),
+            detached: true,
+            sessionId: this.llmService.getActiveSessionId(),
+            sessionFile: this.llmService.getActiveSessionFile(),
+        });
         this.invalidateRun();
         // 语义 3: never kill an in-flight run from here — the registry hands
         // the panel's process to PiAgentService.setIdle, which reclaims it the
@@ -173,6 +236,70 @@ export class LLMView extends ItemView {
             window.clearInterval(this.connectingPoll);
             this.connectingPoll = undefined;
         }
+    }
+
+    /**
+     * In-memory snapshot for the task board (plugin.getTaskBoardRows).
+     *
+     * Contract (task card 验收 4-④): NO RPC, NO disk. The status bar repaints
+     * once a second for every panel, so every field must already live on this
+     * instance — in particular the conversation label comes from the run-start
+     * / tab-title caches, never from conversationLabel() (which scans session
+     * heads on disk).
+     */
+    public getTaskSnapshot(): TaskSnapshot {
+        const cfg = this.plugin.settings.piModeConfig;
+        return {
+            panelId: this.panelId,
+            conversationLabel: this.activeRunLabel || this.cachedLabel || '新对话',
+            backend: this.backend(),
+            model: cfg.model,
+            busy: this.llmService.isBusy(),
+            runStartedAt: this.runStartedAt,
+            currentTool: this.currentToolLabel,
+            queued: this.queuedCount,
+            awaitingDecision: this.pendingDialogSince !== null,
+            decisionSince: this.pendingDialogSince,
+            artifactCount: this.runArtifactCount,
+            lastFinishedAt: this.lastFinishedAt,
+            detached: false,
+        };
+    }
+
+    /**
+     * Public rebind used by LLMPlugin.revealPanelById() when a notification's
+     * panel was already closed: the replacement panel adopts the SAME
+     * conversation (switch_session + read-only replay). No run is started —
+     * 可见不可接管: the detached run landed (or is landing) on its own, its
+     * result is in the jsonl, and this panel is a viewer until the user speaks.
+     */
+    public async adoptSession(sessionId: string, sessionFile: string): Promise<void> {
+        if (this.llmService.isBusy()) return;
+        try {
+            await this.llmService.switchToSession(sessionId, sessionFile);
+            await this.plugin.sessionStore.setLastActive(this.backend(), sessionId);
+            this.invalidateRun();
+            this.chatHistory.clear();
+            this.replaySessionFile(sessionFile);
+            this.refreshSessionArtifactsBar(sessionId);
+            this.refreshTabTitle();
+        } catch (e) {
+            new Notice('恢复对话失败：' + friendlyAgentError(e, this.backend(), this.modelLabel()));
+        }
+    }
+
+    /**
+     * Read-only open of another conversation (可见不可接管): used when the
+     * originating panel is closed but its run is STILL live — switching this
+     * panel's agent onto that session would put two workers on one jsonl.
+     * No switch_session, no run: replay what is on disk and stop there.
+     */
+    public replaySessionOnly(sessionId: string, sessionFile: string): void {
+        this.invalidateRun();
+        this.chatHistory.clear();
+        this.replaySessionFile(sessionFile);
+        this.refreshSessionArtifactsBar(sessionId);
+        this.refreshTabTitle();
     }
 
     async onOpen() {
@@ -251,8 +378,10 @@ export class LLMView extends ItemView {
             onDelete: (entry) => this.deleteConversation(entry),
         });
 
-        // Pending steer/follow-up queue → hint above the input
+        // Pending steer/follow-up queue → hint above the input. The same
+        // callback feeds the task board's 队列 N (in-memory, no RPC).
         this.llmService.setQueueHandler((q: QueueState) => {
+            this.queuedCount = q.steering.length + q.followUp.length;
             this.inputArea.setQueueHint(q.steering.length, q.followUp.length);
         });
 
@@ -282,8 +411,10 @@ export class LLMView extends ItemView {
             if (info.first) {
                 // 语义 3/验收④: stall alerts carry panel + conversation name
                 // so concurrent runs are distinguishable from across the room.
-                new Notice(this.stallText(info), 15000);
-                this.showOsNotification('SmartPi 工具疑似卡死', this.stallText(info));
+                // One channel, chosen by policy: Notice when the human is in
+                // Obsidian, OS notification when away — the old code fired BOTH
+                // (double alert for the same stuck tool).
+                this.notifyUser('stall', 'SmartPi 工具疑似卡死', this.stallText(info));
             }
         });
 
@@ -824,6 +955,13 @@ private deleteConversation(entry: SessionEntry): void {
         // stall / decision point) — 语义 3: notifications from parallel panels
         // must be tellable apart, even after this panel's tab is closed.
         this.activeRunLabel = this.conversationLabel();
+        this.cachedLabel = this.activeRunLabel;
+        // Task-board bookkeeping: a new run owns a fresh live slate. (The
+        // previous run's lastFinishedAt stays until this one lands, but
+        // buildTaskRows never reads it while busy.)
+        this.runStartedAt = Date.now();
+        this.currentToolLabel = null;
+        this.runArtifactCount = 0;
         const isCurrent = () => this.activeRunId === runId && !!streamingEl?.isConnected;
         try {
             this.currentAbortController = new AbortController();
@@ -906,6 +1044,7 @@ private deleteConversation(entry: SessionEntry): void {
                     // args arrive raw from the RPC payload; ALL display
                     // shaping happens in toolPresentation.ts.
                     const label = toolLabel(toolName, args);
+                    this.currentToolLabel = label;
                     // Ownership bookkeeping (display shaping stays in
                     // toolPresentation): remember every path this run mentions.
                     for (const p of extractTouchedPaths(toolName, args, this.vaultPath())) ownedPaths.add(p);
@@ -983,9 +1122,13 @@ private deleteConversation(entry: SessionEntry): void {
             // keeps executing detached; only the process gets reaped at idle).
             // Fresh label here (not activeRunLabel): for the FIRST run of a
             // conversation the auto title only exists now.
-            this.showOsNotification(
+            this.cachedLabel = this.conversationLabel();
+            // Policy-routed: silent when the human is already looking at this
+            // panel, Notice when they are elsewhere in Obsidian, OS otherwise.
+            this.notifyUser(
+                'completion',
                 'SmartPi',
-                `${this.statusTag()}「${this.conversationLabel()}」 Agent finished — ready for review`);
+                `${this.statusTag()}「${this.cachedLabel}」 Agent finished — ready for review`);
 
             // Run completed in this conversation → persist it as the one the
             // user is in (restart resume + list highlighting).
@@ -1029,7 +1172,10 @@ private deleteConversation(entry: SessionEntry): void {
                 new Notice('Request cancelled');
             } else {
                 console.error(`SmartPi ${this.statusTag()} request failed:`, error);
-                new Notice(`SmartPi ${this.statusTag()} request failed: ` + friendlyAgentError(error, this.backend(), this.modelLabel()));
+                // failure = blocking kind: never silent. Notice while the
+                // human is in Obsidian, OS notification when they looked away.
+                this.notifyUser('failure', `SmartPi ${this.statusTag()} request failed`,
+                    friendlyAgentError(error, this.backend(), this.modelLabel()));
             }
         } finally {
             // Stop collecting the moment this run is done/cancelled/superseded;
@@ -1037,6 +1183,7 @@ private deleteConversation(entry: SessionEntry): void {
             // (finalizeRunCard preserves it — closing evidence).
             if (stopArtifactCollector) {
                 const artifacts = stopArtifactCollector.finalFiles();
+                this.runArtifactCount = artifacts.length;
                 // The live list was painted by the last vault event, which may
                 // predate the sibling run's claims (multi-panel fence lands on
                 // the NEXT pass). Repaint once with the final list so the card
@@ -1074,11 +1221,21 @@ private deleteConversation(entry: SessionEntry): void {
             this.stopConnectingPoll();
             this.currentAbortController = undefined;
             this.setLoading(false);
+            // Task-board收口: this `finally` is the ONE teardown shared by
+            // success, failure and AbortError — so the finish stamp is written
+            // exactly once here (the three paths cannot disagree). Live-only
+            // fields are cleared under run ownership: a superseded run must
+            // never wipe the newer run's clock/tool.
+            this.lastFinishedAt = Date.now();
             // Only the owning run drops the reference: a newer run (or an
             // invalidated view after clear/switch) must keep its own card.
             if (this.activeRunId === runId) {
                 this.activeRunId = 0;
                 this.runCardEl = null;
+                this.runStartedAt = null;
+                this.currentToolLabel = null;
+                this.pendingDialogSince = null;
+                this.decisionEscalated = false;
             }
             // 语义 3 tail: if this panel's tab was closed while the run was in
             // flight, the run just landed (resolve OR reject — this finally is
@@ -1163,9 +1320,57 @@ private deleteConversation(entry: SessionEntry): void {
 private async handleDialogRequest(req: any): Promise<any> {
         // 语义 ④: decision-point alerts name the conversation too — with two
         // panels running, "needs you" without a name is a coin flip.
-        this.showOsNotification('SmartPi needs you', `${this.runAttribution()} ${req.method}: ${req.title || 'decision required'}`);
+        this.notifyUser('decision', 'SmartPi needs you',
+            `${this.runAttribution()} ${req.method}: ${req.title || 'decision required'}`);
+        const since = Date.now();
+        this.pendingDialogSince = since;
+        this.decisionEscalated = false;
+        const watch = this.startDecisionWatch(since);
         const { promise } = this.chatHistory.addInteractionCard(req);
-        return promise;
+
+        // Panel closed while the card is up → the promise must settle or the
+        // run awaits forever. The cancel resolves with the protocol shape the
+        // service already understands ({cancelled:true}); it is only ever
+        // triggered from onClose, never by a timer — this policy does not
+        // answer (or cancel) for the user on its own.
+        let cancel = (_response: unknown): void => { /* replaced below */ };
+        const cancelled = new Promise<any>((resolve) => {
+            cancel = () => resolve({ cancelled: true });
+        });
+        this.pendingDialogCancels.add(cancel);
+        try {
+            return await Promise.race([promise, cancelled]);
+        } finally {
+            window.clearInterval(watch);
+            this.pendingDialogCancels.delete(cancel);
+            this.pendingDialogSince = null;
+            this.decisionEscalated = false;
+        }
+    }
+
+    /**
+     * 30s tick that re-pings an unanswered decision card ONCE after
+     * DECISION_ESCALATE_MS, and only when the human is demonstrably not on
+     * this panel (shouldEscalateDecision). Never auto-answers, never cancels.
+     */
+    private startDecisionWatch(since: number): number {
+        return window.setInterval(() => {
+            if (!shouldEscalateDecision({
+                pendingMs: Date.now() - since,
+                ...this.notifyContext(),
+                alreadyEscalated: this.decisionEscalated,
+            })) return;
+            this.decisionEscalated = true;
+            this.notifyUser('decision', 'SmartPi 还在等你',
+                `${this.runAttribution()} 决策卡已等待超过 ${Math.round(DECISION_ESCALATE_MS / 60000)} 分钟`);
+        }, DECISION_WATCH_INTERVAL_MS);
+    }
+
+    /** Settle every waiting dialog as cancelled — only the panel-closed path. */
+    private cancelPendingDialogs(): void {
+        const cancels = [...this.pendingDialogCancels];
+        this.pendingDialogCancels.clear();
+        for (const cancel of cancels) cancel({ cancelled: true });
     }
 
     private handleNotify(req: any): void {
@@ -1175,8 +1380,16 @@ private async handleDialogRequest(req: any): Promise<any> {
             this.openNoteInWorkspace(openPayload.path);
             return;
         }
-        // Pi extension fire-and-forget notify (ctx.ui.notify) → OS notification / Notice.
-        this.showOsNotification(req.title || 'SmartPi', req.message || '');
+        // Pi extension fire-and-forget notify (ctx.ui.notify). Not one of the
+        // four typed kinds — the extension decides what it is, the host only
+        // delivers it with the legacy focus rule (Notice when in Obsidian).
+        const title = req.title || 'SmartPi';
+        const body = req.message || '';
+        if (document.hasFocus()) {
+            new Notice(`${title}: ${body}`);
+            return;
+        }
+        this.sendOsNotification(title, body);
     }
 
     private handleChatAction(action: string, content: string) {
@@ -1260,30 +1473,68 @@ private async handleDialogRequest(req: any): Promise<any> {
     }
 
     /**
-     * Show an OS-level notification when the user is not focused on Obsidian,
-     * so they can look away during long agent runs and be summoned back.
-     * Falls back to an in-app Notice when Obsidian is focused (avoids noise).
+     * The three facts the notification policy needs about THIS panel.
+     * - `panelVisible` is a real DOM check: a visible sidebar tab is not
+     *   necessarily the active leaf, so activeLeaf must not stand in for it.
+     * - `docHasFocus` answers "is the human in Obsidian at all".
+     */
+    private notifyContext(): NotifyContext {
+        return {
+            docHasFocus: document.hasFocus(),
+            panelVisible: this.containerEl.getClientRects().length > 0,
+            panelActive: this.app.workspace.activeLeaf === this.leaf,
+        };
+    }
+
+    /**
+     * Typed, panel-scoped notification (2026-11-03 policy, see
+     * notificationPolicy.ts). `none` is silent on purpose; `notice` keeps the
+     * alert inside Obsidian; `os` summons the human. All four call sites
+     * (completion / decision / stall / failure) go through here so the
+     * "how loud" decision has exactly one owner.
+     */
+    private notifyUser(kind: NotifyKind, title: string, body: string): void {
+        const channel = decideNotify(kind, this.notifyContext());
+        if (channel === 'none') return;
+        if (channel === 'notice') {
+            new Notice(`${title}: ${body}`);
+            return;
+        }
+        this.sendOsNotification(title, body);
+    }
+
+    /**
+     * OS-level notification that lands back on the panel that RAISED it.
      *
      * Uses window.require("electron").remote.Notification — Obsidian runs
      * nodeIntegration:true + contextIsolation:false for plugins and polyfills
      * `electron.remote` itself (verified working on 1.12/1.13).
+     *
+     * Click → revealPanelById(target): the old single activation entry focused
+     * whichever panel happened to be active at click time (the 2026-11-03 bug
+     * this card fixes). The target carries the panel id plus the session it was
+     * bound to at notify time, so a closed panel can be reopened onto the same
+     * conversation. Falls back to an in-app Notice when electron is missing.
      */
-    private showOsNotification(title: string, body: string): void {
-        if (document.hasFocus()) {
-            new Notice(`${title}: ${body}`);
-            return;
-        }
+    private sendOsNotification(title: string, body: string): void {
+        const target = {
+            panelId: this.panelId,
+            sessionId: this.llmService.getActiveSessionId(),
+            sessionFile: this.llmService.getActiveSessionFile(),
+        };
         try {
             const w: any = window;
             const Notification = w.require?.('electron')?.remote?.Notification;
             if (Notification) {
                 const n = new Notification({ title, body, timeoutType: 'default' });
-                // Jump back via the plugin's single activation entry (语义 2).
-                // The old one-liner here (getLeaf().setViewState) hijacked the
-                // MAIN editor leaf into a brand-new panel instead of revealing
-                // an existing tab — a second, divergent "activate SmartPi"
-                // implementation, killed at the review of the multi-panel card.
-                n.on('click', () => { void this.plugin.activateView(); });
+                // Keep a live reference: a GC'd Electron notification never
+                // fires its click handler.
+                liveNotifications.add(n);
+                n.on('click', () => {
+                    liveNotifications.delete(n);
+                    void this.plugin.revealPanelById(target);
+                });
+                n.on('close', () => { liveNotifications.delete(n); });
                 n.show();
                 return;
             }

@@ -2492,3 +2492,53 @@ body {
   font-size: var(--font-ui-smaller);
   color: var(--text-muted);
 }
+
+/* ==========================================================================
+   Task board (2026-11-03) — native status-bar item + 「SmartPi 任务」Modal
+   --------------------------------------------------------------------------
+   Native-first: this is only the status item and the Modal row density.
+   Every color/size comes from Obsidian theme variables — no bespoke palette.
+   ========================================================================== */
+
+.smartpi-task-status {
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.smartpi-task-status:hover {
+  color: var(--text-accent);
+}
+
+.smartpi-task-board-group {
+  margin-bottom: var(--size-4-3, 12px);
+}
+
+.smartpi-task-board-group-title {
+  font-size: var(--font-ui-smaller);
+  font-weight: var(--font-semibold, 600);
+  color: var(--text-muted);
+  margin-bottom: var(--size-4-1, 4px);
+}
+
+.smartpi-task-board-row {
+  padding: var(--size-4-1, 4px) var(--size-4-2, 8px);
+  border-radius: var(--radius-s, 4px);
+  color: var(--text-normal);
+  font-size: var(--font-ui-small);
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.smartpi-task-board-row:hover {
+  background-color: var(--background-modifier-hover);
+}
+
+.smartpi-task-board-row-detached {
+  color: var(--text-muted);
+}
+
+.smartpi-task-board-empty {
+  padding: var(--size-4-2, 8px) 0;
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+}

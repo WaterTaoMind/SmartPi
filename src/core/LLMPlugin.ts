@@ -6,6 +6,8 @@ import { StyleManager } from '../ui/styles/StyleManager';
 import { LLMService } from '../services/LLMService';
 import { SessionStore } from '../sessions/SessionStore';
 import { SessionIndex } from '../sessions/SessionIndex';
+import { buildTaskRows, formatStatusBar, TaskBoardRows, TaskSnapshot } from '../ui/taskBoard';
+import { TaskBoardModal } from '../ui/TaskBoardModal';
 import { configureLogger } from '../utils/smartLogger';
 
 /** One SmartPi panel = one native right-sidebar tab = one agent process. */
@@ -17,6 +19,17 @@ export interface SmartPiPanel {
     view: LLMView | null;
     /** The at-most-one panel that owns restart restoration (registerPanel). */
     restored: boolean;
+}
+
+/**
+ * A panel's frozen task-board state, kept after its tab closes so the
+ * status bar / Modal can still show "后台运行 · 面板已关闭". The session
+ * fields are what make a notification click land back on the right
+ * conversation once the run lands.
+ */
+export interface ClosedPanelSnapshot extends TaskSnapshot {
+    sessionId?: string | null;
+    sessionFile?: string | null;
 }
 
 /**
@@ -44,6 +57,11 @@ export class LLMPlugin extends Plugin {
 
     private panels = new Map<string, SmartPiPanel>();
     private panelSeq = 0;
+
+    /** Frozen snapshots of closed-but-still-running panels (see SmartPiPanel.view). */
+    private closedSnapshots = new Map<string, ClosedPanelSnapshot>();
+    /** Native status-bar item; its lifetime is the plugin's lifetime. */
+    private statusBarItemEl: HTMLElement | null = null;
 
     async onload() {
         await this.loadSettings();
@@ -112,6 +130,19 @@ export class LLMPlugin extends Plugin {
 
         this.styleManager.applyStyles();
 
+        // Native status-bar item (2026-11-03 task board): one glance = how
+        // many runs are live and how many wait on the human. Repainting every
+        // second is intentional — the projection is pure in-memory work over
+        // ≤10 panels (zero RPC, zero disk), and a "refresh only while busy"
+        // state machine would lose the busy→idle repaint and leave the item
+        // stuck on "1 运行中" (task card 范围 7).
+        this.statusBarItemEl = this.addStatusBarItem();
+        this.statusBarItemEl.addClass('smartpi-task-status');
+        this.statusBarItemEl.setAttribute('data-testid', 'smartpi-task-status');
+        this.statusBarItemEl.addEventListener('click', () => this.openTaskBoard());
+        this.refreshTaskStatusBar();
+        this.registerInterval(window.setInterval(() => this.refreshTaskStatusBar(), 1000));
+
         if (this.app.workspace.layoutReady) {
             this.initLeaf();
         } else {
@@ -126,6 +157,13 @@ export class LLMPlugin extends Plugin {
         // unconditionally; markPanelClosed would defer to idle).
         this.panels.forEach((p) => p.service.shutdown());
         this.panels.clear();
+        this.closedSnapshots.clear();
+        // Explicit guard (not `?.remove()`): the item must be gone from the
+        // status bar the moment the plugin unloads.
+        if (this.statusBarItemEl) {
+            this.statusBarItemEl.remove();
+            this.statusBarItemEl = null;
+        }
         this.styleManager.removeStyles();
     }
 
@@ -245,6 +283,9 @@ export class LLMPlugin extends Plugin {
         panel.service.markPanelClosed();
         if (!panel.service.isBusy()) {
             this.panels.delete(id);
+            // Nothing is running — the frozen board row would otherwise live
+            // forever (the cache must stay bounded: task card 范围 7).
+            this.clearClosedPanelSnapshot(id);
         }
     }
 
@@ -253,6 +294,9 @@ export class LLMPlugin extends Plugin {
         const panel = this.panels.get(id);
         if (panel && panel.view === null && !panel.service.isBusy()) {
             this.panels.delete(id);
+            // Expected end of a detached run: its row leaves the board. Do
+            // NOT preserve history here (代决记录 4).
+            this.clearClosedPanelSnapshot(id);
         }
     }
 
@@ -284,6 +328,84 @@ export class LLMPlugin extends Plugin {
             agentUp: p.service.isAgentUp(),
             sessionId: p.service.getActiveSessionId(),
         }));
+    }
+
+    // ------------------------------------------------------------------
+    // Task board (native status bar + Modal, 2026-11-03)
+    // ------------------------------------------------------------------
+
+    /** Pure projection over live snapshots — no RPC, no disk, no async. */
+    getTaskBoardRows(): TaskBoardRows {
+        const snapshots: TaskSnapshot[] = [];
+        for (const [id, panel] of this.panels) {
+            const snapshot = panel.view
+                ? panel.view.getTaskSnapshot()
+                : this.closedSnapshots.get(id);
+            if (!snapshot) continue;
+            // busy is overlaid LIVE: a detached panel's cached snapshot froze
+            // at close time, but service.isBusy() keeps answering until the
+            // run lands and the entry is reaped (验收 4-⑤).
+            snapshots.push({ ...snapshot, busy: panel.service.isBusy() });
+        }
+        return buildTaskRows(snapshots, Date.now());
+    }
+
+    private refreshTaskStatusBar(): void {
+        if (!this.statusBarItemEl) return;
+        this.statusBarItemEl.setText(formatStatusBar(this.getTaskBoardRows()));
+    }
+
+    private openTaskBoard(): void {
+        new TaskBoardModal(this.app, {
+            getRows: () => this.getTaskBoardRows(),
+            onOpenRow: (row) => { void this.revealPanelById({ panelId: row.panelId }); },
+        }).open();
+    }
+
+    cacheClosedPanelSnapshot(snapshot: ClosedPanelSnapshot): void {
+        this.closedSnapshots.set(snapshot.panelId, { ...snapshot, detached: true });
+    }
+
+    clearClosedPanelSnapshot(panelId: string): void {
+        this.closedSnapshots.delete(panelId);
+    }
+
+    /**
+     * Bring the panel that RAISED a notification back into view (P0 fix).
+     *
+     * - panel alive → reveal its leaf (语义 2 untouched: this is a focus, not
+     *   a re-activation of "the active panel");
+     * - panel closed → open a replacement panel onto the SAME conversation.
+     *   While the detached run is still live the replacement is READ-ONLY
+     *   (replay only): binding a second agent to a session a live worker owns
+     *   is exactly what the daemon refuses, and 可见不可接管 is the accepted
+     *   semantic. Once the run has landed, switchToSession + replay continues
+     *   the conversation normally. Never starts a run.
+     */
+    async revealPanelById(target: {
+        panelId: string;
+        sessionId?: string | null;
+        sessionFile?: string | null;
+    }): Promise<void> {
+        const panel = this.panels.get(target.panelId);
+        if (panel?.view) {
+            this.app.workspace.revealLeaf(panel.view.leaf);
+            return;
+        }
+        const cached = this.closedSnapshots.get(target.panelId);
+        const sessionId = target.sessionId ?? cached?.sessionId ?? null;
+        const sessionFile = target.sessionFile ?? cached?.sessionFile ?? null;
+        // Detached AND still working — the new panel must not touch the session.
+        const stillRunning = !!panel && panel.view === null && panel.service.isBusy();
+
+        await this.openPanelInSidebarTab();
+        const view = this.activePanelView();
+        if (!view || !sessionId || !sessionFile) return;
+        if (stillRunning) {
+            view.replaySessionOnly(sessionId, sessionFile);
+        } else {
+            await view.adoptSession(sessionId, sessionFile);
+        }
     }
 
     // ------------------------------------------------------------------
