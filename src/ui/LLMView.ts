@@ -1,6 +1,6 @@
 import { ItemView, WorkspaceLeaf, Notice, MarkdownView, App, TFile, TAbstractFile } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
-import { toolLabel } from './toolPresentation';
+import { formatToolElapsed, toolLabel } from './toolPresentation';
 import { ArtifactChange, ARTIFACT_STORE_CAP, extractPairedClaims, extractProductManifests, extractTouchedPaths, extractWriteConfirmations, filterRunArtifacts, RunArtifactResult } from './runArtifacts';
 import { AgentBackend, LLMRequest, RequestState, QueueState, StallWarningInfo, SessionEntry } from '../core/types';
 import { LLMService } from '../services/LLMService';
@@ -91,6 +91,18 @@ export class LLMView extends ItemView {
     private runStartedAt: number | null = null;
     /** Last tool label rendered for this run — the Modal's 当前工具. */
     private currentToolLabel: string | null = null;
+    /** When the current tool started (null = nothing in flight). */
+    private toolStartedAt: number | null = null;
+    /**
+     * 10s ticker that keeps the concise status line alive during long tools.
+     * Why it exists (2026-11-03 session audit): a 2–7 min md2svg step printed
+     * one static line, the panel looked dead, and the user re-sent the same
+     * prompt up to three times. Elapsed seconds are the cheapest liveness
+     * proof — no RPC, no extra notifications.
+     */
+    private toolTicker?: number;
+    /** StallWatcher has escalated the line; the ticker must not overwrite it. */
+    private stallActive = false;
     /** When the current decision card opened (null = nothing pending). */
     private pendingDialogSince: number | null = null;
     /** steering + followUp lengths from the last queue callback. */
@@ -242,6 +254,34 @@ export class LLMView extends ItemView {
         this.activeRunId = 0;
         this.runCardEl = null;
         this.stopConnectingPoll();
+        this.stopToolTicker();
+        this.stallActive = false;
+    }
+
+    /** Stop the long-tool elapsed ticker (idempotent). */
+    private stopToolTicker(): void {
+        if (this.toolTicker !== undefined) {
+            window.clearInterval(this.toolTicker);
+            this.toolTicker = undefined;
+        }
+        this.toolStartedAt = null;
+    }
+
+    /**
+     * Keep a running tool's status line honest: `⚙ <label> · 已 1 分 05 秒 ·
+     * 仍在运行`, repainted every 10s. Concise mode only (verbose mode already
+     * appends a per-call line; rewriting it would fight the trace).
+     */
+    private startToolTicker(cardEl: HTMLElement, runId: number, label: string): void {
+        this.stopToolTicker();
+        this.toolStartedAt = Date.now();
+        this.toolTicker = window.setInterval(() => {
+            if (this.activeRunId !== runId || this.toolStartedAt === null) return;
+            if (this.stallActive || !cardEl.isConnected) return;
+            this.chatHistory.updateRunStatus(
+                cardEl,
+                `${this.statusTag()} ⚙ ${label} · 已 ${formatToolElapsed(Date.now() - this.toolStartedAt)} · 仍在运行`);
+        }, 10_000);
     }
 
     /** Stop the cold-start status poll, if one is running. */
@@ -419,6 +459,10 @@ export class LLMView extends ItemView {
         });
 
         this.llmService.setStallHandler((info: StallWarningInfo) => {
+            // The stall text owns the status line until the tool ends / the
+            // model speaks again — otherwise the 10s ticker would overwrite
+            // the only warning the user gets.
+            if (this.runCardEl && this.runCardEl.isConnected) this.stallActive = true;
             // The CARD update needs a live card (a stale tick from a
             // superseded run must not paint a rebound card) — but the ALERTS
             // must not: a panel closed mid-run still owns a running agent, and
@@ -1053,6 +1097,10 @@ private deleteConversation(entry: SessionEntry): void {
                     if (!isCurrent()) return;
                     accumulated += chunk;
                     this.stopConnectingPoll();
+                    // The model is talking again: the tool line (and any stall
+                    // escalation) is no longer the freshest signal.
+                    this.stopToolTicker();
+                    this.stallActive = false;
                     if (concise) {
                         if (!streamedOnce) {
                             streamedOnce = true;
@@ -1075,6 +1123,7 @@ private deleteConversation(entry: SessionEntry): void {
                     if (toolCallId) toolArgsById.set(toolCallId, args);
                     if (concise) {
                         toolCount++;
+                        this.startToolTicker(streamingEl!, runId, label);
                         this.chatHistory.updateRunStatus(streamingEl!, `${this.statusTag()} ⚙ ${label} · 第 ${toolCount} 步…`);
                     } else {
                         if (toolCallId) toolLabels.set(toolCallId, label);
@@ -1082,6 +1131,11 @@ private deleteConversation(entry: SessionEntry): void {
                     }
                 },
                 onToolEnd: (toolName: string, isError: boolean, result?: string, toolCallId?: string) => {
+                    // A superseded run must not stop the newer run's ticker.
+                    if (this.activeRunId === runId) {
+                        this.stopToolTicker();
+                        this.stallActive = false;
+                    }
                     // Naming evidence #2/#3 (both from MY OWN tool results, so
                     // they are evidence about my run, not about the vault):
                     // write confirmations ("written <path> 6791") and product
@@ -1253,6 +1307,8 @@ private deleteConversation(entry: SessionEntry): void {
             this.lastFinishedAt = Date.now();
             // Only the owning run drops the reference: a newer run (or an
             // invalidated view after clear/switch) must keep its own card.
+            this.stopToolTicker();
+            this.stallActive = false;
             if (this.activeRunId === runId) {
                 this.activeRunId = 0;
                 this.runCardEl = null;

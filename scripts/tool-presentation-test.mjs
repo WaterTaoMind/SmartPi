@@ -36,7 +36,7 @@ await build({
     outfile: bundlePath,
     logLevel: 'silent',
 });
-const { toolLabel, toolDetail, truncateMiddle } = createRequire(bundlePath)(bundlePath);
+const { toolLabel, toolDetail, truncateMiddle, formatToolElapsed } = createRequire(bundlePath)(bundlePath);
 
 let passed = 0;
 let failed = 0;
@@ -156,6 +156,17 @@ for (const n of names) {
     }
 }
 check('sweep-no-throw-no-leak', sweep.length === 0, sweep.slice(0, 5));
+
+// ⑨ long-tool elapsed (2026-11-03 session audit: a silent 2–7 min md2svg step
+//    made the panel look dead; the ticker must read like a clock).
+check('elapsed-zero', formatToolElapsed(0) === '0 秒', formatToolElapsed(0));
+check('elapsed-negative-degrades', formatToolElapsed(-5) === '0 秒', formatToolElapsed(-5));
+check('elapsed-nan-degrades', formatToolElapsed(Number.NaN) === '0 秒', formatToolElapsed(Number.NaN));
+check('elapsed-59s', formatToolElapsed(59_999) === '59 秒', formatToolElapsed(59_999));
+check('elapsed-60s', formatToolElapsed(60_000) === '1 分 00 秒', formatToolElapsed(60_000));
+check('elapsed-119s', formatToolElapsed(119_000) === '1 分 59 秒', formatToolElapsed(119_000));
+check('elapsed-7min', formatToolElapsed(7 * 60_000 + 3_000) === '7 分 03 秒', formatToolElapsed(7 * 60_000 + 3_000));
+check('elapsed-1h', formatToolElapsed(3_600_000) === '1 小时 0 分', formatToolElapsed(3_600_000));
 
 console.log(results.join('\n'));
 console.log(`cases=${passed + failed} passed=${passed} failed=${failed}`);

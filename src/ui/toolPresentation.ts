@@ -170,3 +170,22 @@ export function toolDetail(toolName: string, args: unknown): string | undefined 
             return undefined;
     }
 }
+
+/**
+ * Elapsed time for a long-running tool, rendered on the run card's status
+ * line (2026-11-03, from the session audit: a 2–7 minute md2svg step showed
+ * only「⚙ 执行代码」, looked dead, and the user re-sent the same prompt three
+ * times). Seconds matter here — "已 1 分 05 秒" is the difference between
+ * "alive" and "hung" — so this is deliberately finer-grained than the task
+ * board's minute-level formatElapsed.
+ *
+ * Pure and total: non-finite / negative input degrades to「0 秒」.
+ */
+export function formatToolElapsed(ms: number): string {
+    if (!Number.isFinite(ms) || ms <= 0) return '0 秒';
+    const total = Math.floor(ms / 1000);
+    if (total < 60) return `${total} 秒`;
+    const minutes = Math.floor(total / 60);
+    if (minutes < 60) return `${minutes} 分 ${String(total % 60).padStart(2, '0')} 秒`;
+    return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
