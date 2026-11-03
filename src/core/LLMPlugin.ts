@@ -395,6 +395,10 @@ export class LLMPlugin extends Plugin {
         const cached = this.closedSnapshots.get(target.panelId);
         const sessionId = target.sessionId ?? cached?.sessionId ?? null;
         const sessionFile = target.sessionFile ?? cached?.sessionFile ?? null;
+        // Nothing left to reopen (e.g. a stale task-board row for a panel that
+        // was already reaped): do NOT create an empty tab, which would look
+        // like the click "did nothing" while leaving junk behind.
+        if (!sessionId || !sessionFile) return;
         // Detached AND still working — the new panel must not touch the session.
         const stillRunning = !!panel && panel.view === null && panel.service.isBusy();
 

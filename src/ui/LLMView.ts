@@ -70,6 +70,13 @@ export class LLMView extends ItemView {
     private activeRunLabel = '';
     /** Conversation name shown in the tab header (see refreshTabTitle). */
     private displayName = '';
+    /**
+     * Read-only preview of ANOTHER panel's conversation (replaySessionOnly):
+     * the tab must not claim this panel's own (empty) session while showing
+     * that history. Cleared by the next refreshTabTitle (user speaks, switches,
+     * resets) — at which point the title follows the panel's real binding again.
+     */
+    private previewedLabel: string | null = null;
     /** Interval that flips the run card off "正在连接 agent…" once it is up. */
     private connectingPoll?: number;
     /** Guards startNewSession against re-entry (＋ is no longer modal-gated). */
@@ -156,10 +163,17 @@ export class LLMView extends ItemView {
      * it too, but it recreates the view and would kill this panel's process).
      */
     private refreshTabTitle(): void {
+        // Any real title refresh means the panel is back on its OWN binding.
+        this.previewedLabel = null;
         const label = this.conversationLabel();
         // Cache for the in-memory task snapshot (this is the one place the
         // label is recomputed from disk — see getTaskSnapshot).
         this.cachedLabel = label;
+        this.applyTabTitle(label);
+    }
+
+    /** Single writer of the tab header (cosmetic, never recreates the view). */
+    private applyTabTitle(label: string): void {
         if (label === this.displayName) return;
         this.displayName = label;
         try { this.app.workspace.trigger('layout-change'); } catch { /* cosmetic */ }
@@ -251,7 +265,7 @@ export class LLMView extends ItemView {
         const cfg = this.plugin.settings.piModeConfig;
         return {
             panelId: this.panelId,
-            conversationLabel: this.activeRunLabel || this.cachedLabel || '新对话',
+            conversationLabel: this.previewedLabel || this.activeRunLabel || this.cachedLabel || '新对话',
             backend: this.backend(),
             model: cfg.model,
             busy: this.llmService.isBusy(),
@@ -299,7 +313,13 @@ export class LLMView extends ItemView {
         this.chatHistory.clear();
         this.replaySessionFile(sessionFile);
         this.refreshSessionArtifactsBar(sessionId);
-        this.refreshTabTitle();
+        // Read-only: this panel is NOT bound to that session, so the title
+        // must say 只读 instead of claiming this panel's own empty conversation.
+        const label = this.labelForSession(sessionId);
+        this.previewedLabel = label;
+        this.cachedLabel = label;
+        this.applyTabTitle(`只读 · ${label}`);
+        new Notice(`该会话仍在后台运行：这里只读预览「${label}」，完成后可从「对话」列表继续。`);
     }
 
     async onOpen() {
@@ -619,7 +639,11 @@ private activeSessionIdForHighlight(): string | null {
  * title → auto title (first user message) → short session id → 「新对话」.
  */
 private conversationLabel(): string {
-    const id = this.llmService.getActiveSessionId();
+    return this.labelForSession(this.llmService.getActiveSessionId());
+}
+
+/** Label for any session id (same precedence as conversationLabel). */
+private labelForSession(id: string | null): string {
     if (!id) return '新对话';
     const custom = this.plugin.sessionStore.getMeta(id).title?.trim();
     if (custom) return custom;
