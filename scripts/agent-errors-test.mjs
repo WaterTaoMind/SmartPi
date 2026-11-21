@@ -92,6 +92,20 @@ check('guidance-without-label', unnamed.includes('当前配置的模型'), unnam
 // ⑨ Guidance never hides the original error (the UI prints both).
 check('raw-error-preserved', revoked.includes('原始报错：') && revoked.includes('****a9c9'), revoked);
 
+// ⑩ Image refusals name the model and point at the model picker — and must
+// beat the model-unavailable bucket ("is not supported" would match it).
+const imageRefused = classify('Model fake/textonly does not accept image input.');
+check('image-refusal-actionable',
+    imageRefused.includes('不支持图片输入') && imageRefused.includes('切换模型') && imageRefused.includes(LABEL),
+    imageRefused);
+check('image-refusal-not-model-unavailable', !imageRefused.includes(MODEL_GUIDANCE), imageRefused);
+const piImageRefused = classify('Images are not supported by the current model');
+check('pi-image-wording-actionable', piImageRefused.includes('不支持图片输入'), piImageRefused);
+
+// ⑪ Unrelated image errors keep their own wording (no keyword overreach).
+const imageToolErr = classify('error: could not decode image /vault/pic.png');
+check('image-tool-error-untouched', imageToolErr === 'error: could not decode image /vault/pic.png', imageToolErr);
+
 console.log(results.join('\n'));
 console.log(`cases=${passed + failed}`);
 if (failed > 0) {

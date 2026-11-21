@@ -1,8 +1,13 @@
-import { App } from 'obsidian';
+import { App, Notice } from 'obsidian';
 import { SendIcon, StopIcon, NewSessionIcon, HistoryIcon, EyeIcon } from '../../constants/icons';
 import { AgentCommand } from '../../core/types';
 import { CommandSuggestPopup } from './CommandSuggestPopup';
 import { applyCommand, filterCommands, findSlashTrigger, SlashTrigger } from '../commandSuggest';
+import {
+    bytesToBase64, clampImageAttachments, ClipboardFileLike, extractClipboardImages,
+    firstUnsupportedImageMime, ImageAttachment, ImageReject, isSupportedImageMime, MAX_IMAGES_PER_MESSAGE,
+    MAX_IMAGE_BYTES, normalizeImageMime, toDataUrl,
+} from '../../core/imageInput';
 
 /**
  * SmartPi input area — Pi-only.
@@ -33,6 +38,9 @@ export class InputArea {
     private extStatusEl: HTMLElement;
     private extStatuses = new Map<string, string>();
     private mode: 'kick' | 'queue' = 'kick';
+    /** In-memory pasted images for the NEXT message (never persisted). */
+    private images: ImageAttachment[] = [];
+    private imagePreviewsEl: HTMLElement;
 
     // Inline "/" command suggestions (pure logic in ../commandSuggest).
     private slashPopup = new CommandSuggestPopup();
@@ -64,12 +72,17 @@ export class InputArea {
         // Run-status strip: only visible while the agent is processing.
         this.statusEl = unified.createDiv({ cls: 'llm-run-status' });
 
+        // Pasted-image tray, directly above the textarea. Reuses the existing
+        // attachment-preview styles; hidden while empty. Images live ONLY in
+        // memory here (this.images) — never written to the vault.
+        this.imagePreviewsEl = unified.createDiv({ cls: 'llm-image-previews' });
+
         const textAreaContainer = unified.createDiv({ cls: 'llm-textarea-container' });
         this.promptInput = textAreaContainer.createEl('textarea', {
             cls: 'llm-unified-prompt-input',
             attr: {
                 rows: '2',
-                placeholder: 'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note 引用 / @note:full 全文 · /命令)'
+                placeholder: 'Message SmartPi…  (Enter to send · Shift+Enter for newline · 可直接粘贴截图 · @note 引用 / @note:full 全文 · /命令)'
             }
         });
 
@@ -194,6 +207,52 @@ export class InputArea {
         // here because the popup prevents mousedown default.
         this.promptInput.addEventListener('focusout', () => this.closeSlashPopup());
         this.slashPopup.onPick = (command) => this.acceptSlashCommand(command);
+
+        // Screenshot paste (the ONLY image entry point — no button, no drop,
+        // no file picker). An event carrying no supported image is not
+        // touched, so plain-text paste keeps working unchanged.
+        this.promptInput.addEventListener('paste', (e: ClipboardEvent) => {
+            const data = e.clipboardData;
+            if (!data) return;
+            const files = extractClipboardImages(
+                Array.prototype.slice.call(data.items || []) as any,
+                Array.prototype.slice.call(data.files || []) as any
+            );
+            if (files.length > 0) {
+                e.preventDefault();
+                void this.addImageFiles(files);
+                return;
+            }
+            const types = Array.prototype.slice.call(data.types || []) as string[];
+            const payloadHasText = types.indexOf('text/plain') >= 0 || types.indexOf('text/html') >= 0;
+            // An image of an unsupported type (svg/tiff/…) is not silently
+            // dropped: when the payload carries no text either, the paste is
+            // ours to explain. A rich copy that ALSO has text is left alone
+            // so its text part still pastes.
+            const unsupported = firstUnsupportedImageMime(
+                Array.prototype.slice.call(data.items || []) as any,
+                Array.prototype.slice.call(data.files || []) as any
+            );
+            if (unsupported && !payloadHasText) {
+                e.preventDefault();
+                new Notice(`不支持的图片格式（${unsupported}）。支持 png / jpeg / gif / webp / bmp`);
+                return;
+            }
+            // A clearly text-only payload never touches Electron's clipboard
+            // API (reading it from the renderer logs a deprecation warning on
+            // every plain-text paste; see the 2026-11-21 GUI run).
+            const mayCarryFiles = types.some((t) => t === 'Files' || t.indexOf('image/') === 0);
+            if (!mayCarryFiles && types.length > 0) return;
+            // Electron fallback: some paste payloads expose no image item
+            // even though the clipboard holds one. Same user gesture, so
+            // reading it here is legitimate; when there is no image we let
+            // the event through untouched.
+            const fromClipboard = this.readElectronClipboardImage();
+            if (fromClipboard) {
+                e.preventDefault();
+                this.addImages([fromClipboard]);
+            }
+        });
     }
 
     /** Inject the command list (getAgentCommands) for inline "/" suggestions. */
@@ -318,6 +377,136 @@ export class InputArea {
         this.closeSlashPopup();
     }
 
+    // ------------------------------------------------------------------
+    // Pasted images (memory only — never a vault file, never a temp path)
+    // ------------------------------------------------------------------
+
+    /** Images attached to the NEXT message (copy: callers may re-send them). */
+    getImages(): ImageAttachment[] {
+        return this.images.slice();
+    }
+
+    hasImages(): boolean {
+        return this.images.length > 0;
+    }
+
+    /**
+     * Admit attachments through the shared gate (mime / 25MB / 4 images),
+     * report every rejection as a Notice, then repaint the tray. Never throws.
+     */
+    addImages(incoming: ImageAttachment[]): void {
+        const result = clampImageAttachments(this.images, incoming);
+        const had = this.images.length;
+        this.images = result.images;
+        if (this.images.length !== had) this.renderImagePreviews();
+        this.reportImageRejects(result.rejected);
+    }
+
+    clearImages(): void {
+        this.images = [];
+        this.renderImagePreviews();
+    }
+
+    /** Read pasted clipboard files into base64 attachments. */
+    private async addImageFiles(files: ClipboardFileLike[]): Promise<void> {
+        const attachments: ImageAttachment[] = [];
+        let readFailures = 0;
+        for (const file of files) {
+            const mimeType = normalizeImageMime(file.type);
+            if (!isSupportedImageMime(mimeType)) continue;
+            // Oversize images are reported without reading their bytes.
+            if (typeof file.size === 'number' && file.size > MAX_IMAGE_BYTES) {
+                attachments.push({ data: '', mimeType, name: file.name, size: file.size });
+                continue;
+            }
+            try {
+                const buffer = await file.arrayBuffer();
+                attachments.push({
+                    data: bytesToBase64(new Uint8Array(buffer)),
+                    mimeType,
+                    name: file.name,
+                    size: buffer.byteLength,
+                });
+            } catch {
+                readFailures++;
+            }
+        }
+        if (readFailures > 0) {
+            new Notice(`读取剪贴板图片失败（${readFailures} 张），请重试`);
+        }
+        this.addImages(attachments);
+    }
+
+    /**
+     * Electron fallback for paste payloads that expose no image item. Runs in
+     * the same user gesture; returns null whenever the clipboard has no image
+     * (then the paste event is left alone and text pastes normally).
+     */
+    private readElectronClipboardImage(): ImageAttachment | null {
+        try {
+            const requireFn = (window as any).require;
+            if (typeof requireFn !== 'function') return null;
+            const electron = requireFn('electron');
+            const image = electron?.clipboard?.readImage?.();
+            if (!image || (typeof image.isEmpty === 'function' && image.isEmpty())) return null;
+            const png = image.toPNG();
+            if (!png || !png.length) return null;
+            const bytes = new Uint8Array(png);
+            return { data: bytesToBase64(bytes), mimeType: 'image/png', name: 'screenshot.png', size: bytes.length };
+        } catch {
+            return null;
+        }
+    }
+
+    private reportImageRejects(rejected: ImageReject[]): void {
+        if (rejected.length === 0) return;
+        let tooMany = 0, tooLarge = 0, badMime = 0;
+        for (const r of rejected) {
+            if (r.reason === 'too-many') tooMany++;
+            else if (r.reason === 'too-large') tooLarge++;
+            else badMime++;
+        }
+        if (tooMany > 0) {
+            new Notice(`最多只能附 ${MAX_IMAGES_PER_MESSAGE} 张图片，多出的 ${tooMany} 张未添加`);
+        }
+        if (tooLarge > 0) {
+            new Notice(`图片超过 ${Math.round(MAX_IMAGE_BYTES / 1024 / 1024)}MB，${tooLarge} 张未添加`);
+        }
+        if (badMime > 0) {
+            new Notice(`不支持的图片格式（支持 png / jpeg / gif / webp / bmp），${badMime} 张未添加`);
+        }
+    }
+
+    private renderImagePreviews(): void {
+        this.imagePreviewsEl.empty();
+        this.imagePreviewsEl.style.display = this.images.length > 0 ? 'flex' : 'none';
+        this.images.forEach((image, index) => {
+            const wrapper = this.imagePreviewsEl.createDiv({ cls: 'llm-image-preview-wrapper' });
+            wrapper.createEl('img', {
+                cls: 'llm-image-thumbnail',
+                attr: {
+                    src: toDataUrl(image),
+                    alt: image.name || `图片 ${index + 1}`,
+                },
+            });
+            wrapper.createDiv({
+                cls: 'llm-image-label',
+                text: image.name || `图片 ${index + 1}`,
+            });
+            const remove = wrapper.createEl('button', {
+                cls: 'llm-image-delete-btn',
+                text: '×',
+                attr: { title: '移除这张图片' },
+            });
+            remove.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this.images.splice(index, 1);
+                this.renderImagePreviews();
+            });
+        });
+    }
+
     /** Disable ＋ while a session reset is in flight (it can take minutes). */
     setNewSessionEnabled(enabled: boolean): void {
         this.newSessionBtn.disabled = !enabled;
@@ -332,7 +521,7 @@ export class InputArea {
             this.sendButton.setAttribute('data-tooltip', '停止当前任务');
             this.sendButton.classList.add('llm-button-processing');
             this.modeToggleEl.style.display = '';
-            this.promptInput.setAttribute('placeholder', '输入指令，Enter 发送…');
+            this.promptInput.setAttribute('placeholder', '输入指令，Enter 发送…（可直接粘贴截图）');
             this.renderStatus();
         } else {
             this.sendButton.innerHTML = SendIcon;
@@ -340,7 +529,7 @@ export class InputArea {
             this.sendButton.classList.remove('llm-button-processing');
             this.modeToggleEl.style.display = 'none';
             this.promptInput.setAttribute('placeholder',
-                'Message SmartPi…  (Enter to send · Shift+Enter for newline · @note 引用 / @note:full 全文 · /命令)');
+                'Message SmartPi…  (Enter to send · Shift+Enter for newline · 可直接粘贴截图 · @note 引用 / @note:full 全文 · /命令)');
             this.statusEl.empty();
         }
     }

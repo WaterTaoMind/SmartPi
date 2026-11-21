@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { AgentBackend, ConversationMeta, PiModeConfig, SessionEntry } from '../core/types';
+import { stripImageHints } from '../core/imageInput';
 
 /**
  * SessionIndex — the single place that knows how to read the session dirs.
@@ -196,11 +197,14 @@ export class SessionIndex {
                     } else if (e?.type === 'message' && !info.firstUserMessage) {
                         const m = e.message;
                         if (m?.role === 'user' && Array.isArray(m.content)) {
-                            const text = m.content
+                            // pi appends persisted image hints after a
+                            // screenshot prompt; they must not become the
+                            // conversation title.
+                            const text = stripImageHints(m.content
                                 .filter((b: any) => b?.type === 'text' && typeof b.text === 'string')
                                 .map((b: any) => b.text)
                                 .join('\n')
-                                .trim();
+                                .trim());
                             if (text) info.firstUserMessage = text;
                         }
                     }

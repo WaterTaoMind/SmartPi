@@ -1,5 +1,5 @@
 import { App } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, QueueState, StallWarningInfo, AgentCommand, AgentModelInfo, AgentThinkingLevel } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, QueueState, StallWarningInfo, AgentCommand, AgentModelInfo, AgentThinkingLevel, ImageSupportInfo } from '../core/types';
 import { PiAgentService } from './PiAgentService';
 
 /**
@@ -91,6 +91,20 @@ export class LLMService {
     /** Live model catalog (get_available_models RPC); empty when unavailable. */
     async getAvailableModels(): Promise<AgentModelInfo[]> {
         return this.piAgentService.getAvailableModels();
+    }
+
+    /**
+     * Whether the configured model accepts inline images (catalog `input`).
+     * 'unknown' means the catalog could not answer — send anyway, the
+     * backend remains the final judge.
+     */
+    async getModelImageSupport(provider: string, id: string): Promise<'allow' | 'block' | 'unknown'> {
+        return this.piAgentService.getModelImageSupport(provider, id);
+    }
+
+    /** Image verdict for the model the agent is CURRENTLY running (live identity). */
+    async getLiveModelImageSupport(): Promise<ImageSupportInfo> {
+        return this.piAgentService.getLiveModelImageSupport();
     }
 
     /**

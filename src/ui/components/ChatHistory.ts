@@ -1,6 +1,7 @@
 import { ChatMessage, ExtensionUIDialogRequest, ExtensionUIDialogResponse } from '../../core/types';
 import { UserIcon, ChatbotIcon } from '../../constants/icons';
 import { App, Component, MarkdownRenderer, Notice } from 'obsidian';
+import { mimeToExtension, splitDataUrl } from '../../core/imageInput';
 
 /**
  * No host-side "type your own answer" sentinel on select cards: the RPC dialog
@@ -314,27 +315,37 @@ export class ChatHistory {
         this.addMessageActions(messageEl, message);
     }
 
+    /**
+     * Images are stored as data URLs since 2026-11-21 (pasted screenshots
+     * keep their real mime: png stays png). Rows written before that hold
+     * bare base64, which was always JPEG — the fallback keeps them working.
+     */
+    private imageSrc(image: string): string {
+        return image.indexOf('data:') === 0 ? image : `data:image/jpeg;base64,${image}`;
+    }
+
     private addImagesToMessage(messageEl: HTMLElement, images: string[]) {
         const chatContent = messageEl.querySelector('.llm-chat-content');
         if (!chatContent) return;
 
         const imagesContainer = chatContent.createDiv({ cls: 'llm-chat-images' });
-        
-        images.forEach((imageData, index) => {
+
+        images.forEach((rawImage, index) => {
+            const src = this.imageSrc(rawImage);
             const imageContainer = imagesContainer.createDiv({ cls: 'llm-chat-image-container' });
-            
+
             // Create image element
-            const img = imageContainer.createEl('img', { 
+            const img = imageContainer.createEl('img', {
                 cls: 'llm-chat-image',
                 attr: {
-                    src: `data:image/jpeg;base64,${imageData}`,
-                    alt: `Generated image ${index + 1}`,
+                    src,
+                    alt: `Image ${index + 1}`,
                     loading: 'lazy'
                 }
             });
-            
+
             // Add click handler for full-size view
-            img.onclick = () => this.showImageModal(imageData, index + 1);
+            img.onclick = () => this.showImageModal(src, index + 1);
             
             // Add image actions
             const imageActions = imageContainer.createDiv({ cls: 'llm-image-actions' });
@@ -347,7 +358,7 @@ export class ChatHistory {
             downloadButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
             downloadButton.onclick = (e) => {
                 e.stopPropagation();
-                this.downloadImage(imageData, index + 1);
+                this.downloadImage(src, index + 1);
             };
             
             // Copy button
@@ -358,12 +369,12 @@ export class ChatHistory {
             copyImageButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2 2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`;
             copyImageButton.onclick = (e) => {
                 e.stopPropagation();
-                this.copyImageToClipboard(imageData, copyImageButton);
+                this.copyImageToClipboard(src, copyImageButton);
             };
         });
     }
 
-    private showImageModal(imageData: string, imageNumber: number) {
+    private showImageModal(src: string, imageNumber: number) {
         // Create modal overlay
         const modal = document.body.createDiv({ cls: 'llm-image-modal' });
         
@@ -381,8 +392,8 @@ export class ChatHistory {
         const img = modalContent.createEl('img', {
             cls: 'llm-image-modal-img',
             attr: {
-                src: `data:image/jpeg;base64,${imageData}`,
-                alt: `Generated image ${imageNumber}`
+                src,
+                alt: `Image ${imageNumber}`
             }
         });
         
@@ -403,22 +414,26 @@ export class ChatHistory {
         document.addEventListener('keydown', handleEscape);
     }
 
-    private downloadImage(imageData: string, imageNumber: number) {
+    private downloadImage(src: string, imageNumber: number) {
         try {
-            // Convert base64 to blob
-            const byteCharacters = atob(imageData);
+            // The data URL is the source of truth for BOTH bytes and mime
+            // (pasted PNGs used to be labelled jpeg — and downloaded as .jpg).
+            const parsed = splitDataUrl(src);
+            const mime = parsed ? parsed.mimeType : 'image/jpeg';
+            const payload = parsed ? parsed.data : src;
+            const byteCharacters = atob(payload);
             const byteNumbers = new Array(byteCharacters.length);
             for (let i = 0; i < byteCharacters.length; i++) {
                 byteNumbers[i] = byteCharacters.charCodeAt(i);
             }
             const byteArray = new Uint8Array(byteNumbers);
-            const blob = new Blob([byteArray], { type: 'image/jpeg' });
-            
+            const blob = new Blob([byteArray], { type: mime });
+
             // Create download link
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `generated-image-${imageNumber}-${Date.now()}.jpg`;
+            a.download = `smartpi-image-${imageNumber}-${Date.now()}.${mimeToExtension(mime)}`;
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
@@ -428,22 +443,24 @@ export class ChatHistory {
         }
     }
 
-    private async copyImageToClipboard(imageData: string, button: HTMLElement) {
+    private async copyImageToClipboard(src: string, button: HTMLElement) {
         try {
-            // Convert base64 to blob
-            const byteCharacters = atob(imageData);
+            const parsed = splitDataUrl(src);
+            const mime = parsed ? parsed.mimeType : 'image/jpeg';
+            const payload = parsed ? parsed.data : src;
+            const byteCharacters = atob(payload);
             const byteNumbers = new Array(byteCharacters.length);
             for (let i = 0; i < byteCharacters.length; i++) {
                 byteNumbers[i] = byteCharacters.charCodeAt(i);
             }
             const byteArray = new Uint8Array(byteNumbers);
-            const blob = new Blob([byteArray], { type: 'image/jpeg' });
-            
-            // Copy to clipboard
+            const blob = new Blob([byteArray], { type: mime });
+
+            // Copy to clipboard under its real mime type.
             await navigator.clipboard.write([
-                new ClipboardItem({ 'image/jpeg': blob })
+                new ClipboardItem({ [mime]: blob })
             ]);
-            
+
             button.classList.add('copied');
             setTimeout(() => button.classList.remove('copied'), 1000);
             new Notice('Image copied to clipboard');
@@ -451,7 +468,7 @@ export class ChatHistory {
             console.error('Failed to copy image to clipboard:', error);
             // Fallback: copy as data URL
             try {
-                await navigator.clipboard.writeText(`data:image/jpeg;base64,${imageData}`);
+                await navigator.clipboard.writeText(src);
                 button.classList.add('copied');
                 setTimeout(() => button.classList.remove('copied'), 1000);
                 new Notice('Image copied to clipboard');
@@ -957,12 +974,15 @@ export class ChatHistory {
      * via onRetry. Text-labeled (not icon-only) so its purpose needs no tooltip
      * guessing — writing-flow failures must be one-click recoverable.
      */
-    public addRetryButton(messageEl: HTMLElement, prompt: string, label = '↻ 重试'): void {
+    public addRetryButton(messageEl: HTMLElement, prompt: string, label = '↻ 重试',
+        onRetry?: () => void): void {
         let container = messageEl.querySelector(':scope > .llm-message-actions') as HTMLElement | null;
         if (!container) container = messageEl.createDiv({ cls: 'llm-message-actions' });
         const btn = container.createEl('button', { cls: 'llm-block-action llm-retry-action', text: label });
         btn.setAttribute('title', '重新发送上一条消息');
-        btn.onclick = () => this.onRetry?.(prompt);
+        // Runs that carried pasted images must be retried WITH them — the
+        // plain prompt is only the canned "look at the screenshot" text.
+        btn.onclick = () => onRetry ? onRetry() : this.onRetry?.(prompt);
     }
 
     /**
@@ -1092,21 +1112,22 @@ export class ChatHistory {
     private addImagesToProgressMessage(container: HTMLElement, images: string[]) {
         const imagesContainer = container.createDiv({ cls: 'llm-chat-images' });
         
-        images.forEach((imageData, index) => {
+        images.forEach((rawImage, index) => {
+            const src = this.imageSrc(rawImage);
             const imageContainer = imagesContainer.createDiv({ cls: 'llm-chat-image-container' });
-            
+
             // Create image element
-            const img = imageContainer.createEl('img', { 
+            const img = imageContainer.createEl('img', {
                 cls: 'llm-chat-image',
                 attr: {
-                    src: `data:image/jpeg;base64,${imageData}`,
-                    alt: `Generated image ${index + 1}`,
+                    src,
+                    alt: `Image ${index + 1}`,
                     loading: 'lazy'
                 }
             });
-            
+
             // Add click handler for full-size view
-            img.onclick = () => this.showImageModal(imageData, index + 1);
+            img.onclick = () => this.showImageModal(src, index + 1);
             
             // Add image actions
             const imageActions = imageContainer.createDiv({ cls: 'llm-image-actions' });
@@ -1119,7 +1140,7 @@ export class ChatHistory {
             downloadButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
             downloadButton.onclick = (e) => {
                 e.stopPropagation();
-                this.downloadImage(imageData, index + 1);
+                this.downloadImage(src, index + 1);
             };
             
             // Copy button
@@ -1130,7 +1151,7 @@ export class ChatHistory {
             copyImageButton.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>`;
             copyImageButton.onclick = (e) => {
                 e.stopPropagation();
-                this.copyImageToClipboard(imageData, copyImageButton);
+                this.copyImageToClipboard(src, copyImageButton);
             };
         });
     }

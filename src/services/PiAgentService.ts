@@ -1,11 +1,12 @@
 import { spawn, ChildProcess } from 'child_process';
 import * as readline from 'readline';
 import { App, MarkdownView } from 'obsidian';
-import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState, AgentCommand, AgentModelInfo, AgentThinkingLevel, StallWarningInfo } from '../core/types';
+import { LLMRequest, LLMResponse, LLMPluginSettings, PiModeConfig, AgentBackend, ExtensionUIDialogRequest, ExtensionUIDialogResponse, QueueState, AgentCommand, AgentModelInfo, AgentThinkingLevel, ImageSupportInfo, StallWarningInfo } from '../core/types';
 import { logger } from '../utils/smartLogger';
 import { PathResolver } from '../utils/pathUtils';
 import { friendlyAgentError, AGENT_ERROR_PREFIX } from '../utils/agentErrors';
 import { StallWatcher, StallWatchInfo } from './StallWatcher';
+import { decideImageSend, toRpcImages } from '../core/imageInput';
 import { getLoginShellEnv } from '../utils/loginShellEnv';
 import { SessionIndex } from '../sessions/SessionIndex';
 import * as path from 'path';
@@ -2141,6 +2142,11 @@ export class PiAgentService {
                     name: typeof m.name === 'string' ? m.name : undefined,
                     contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : undefined,
                     reasoning: m.reasoning === true,
+                    // Modalities ('text' / 'image') — the image gate's ONLY
+                    // source. pi's get_state carries it; prime's does NOT.
+                    input: Array.isArray(m.input)
+                        ? m.input.filter((x: any) => typeof x === 'string')
+                        : undefined,
                 }));
         } catch (e) {
             // Do NOT swallow: an empty list and a dead daemon are different
@@ -2150,6 +2156,54 @@ export class PiAgentService {
             this.slog.warn('⚠️', `get_available_models failed: ${e}`);
             throw e instanceof Error ? e : new Error(String(e));
         }
+    }
+
+    /**
+     * Can the current model accept inline images?
+     *
+     * Source is the live catalog's `input` ONLY. get_state looks tempting but
+     * prime's model object has no `input` key, so gating on it would reject
+     * every image under prime. Catalog query failure → 'unknown' (the backend
+     * is the final judge); an explicit text-only list → 'block'.
+     */
+    async getModelImageSupport(provider: string, id: string): Promise<'allow' | 'block' | 'unknown'> {
+        try {
+            const models = await this.getAvailableModels();
+            const model = models.find((m) => m.provider === provider && m.id === id);
+            return decideImageSend(model ? model.input : undefined);
+        } catch (e) {
+            this.slog.warn('⚠️', `image capability lookup failed: ${e}`);
+            return 'unknown';
+        }
+    }
+
+    /**
+     * Image verdict for the LIVE model.
+     *
+     * Identity comes from get_state (which, unlike the catalog, always reflects
+     * what the agent is actually running — prime reverts to its daemon default
+     * on respawn, so the plugin's persisted provider/model can be stale).
+     * get_state's model has NO `input` on prime, so the catalog is still the
+     * capability source. Falls back to the configured model when the probe
+     * fails. The returned provider/id name the model in user-facing errors.
+     */
+    async getLiveModelImageSupport(): Promise<ImageSupportInfo> {
+        const cfg = this.settings.piModeConfig;
+        let provider = cfg.provider;
+        let id = cfg.model;
+        try {
+            await this.ensureProcess();
+            const response = await this.sendCommand({ type: 'get_state' }, 5000);
+            const live = response.data?.model;
+            if (live && typeof live.provider === 'string' && typeof live.id === 'string') {
+                provider = live.provider;
+                id = live.id;
+            }
+        } catch (e) {
+            this.slog.warn('⚠️', `live model lookup failed, using configured model ${provider}/${id}: ${e}`);
+        }
+        const verdict = await this.getModelImageSupport(provider, id);
+        return { verdict, provider, id };
     }
 
     /**
@@ -2250,7 +2304,12 @@ export class PiAgentService {
         const reqType = wasBusy
             ? (request.streamingBehavior === 'followUp' ? 'follow_up' : 'steer')
             : 'prompt';
+        // Inline images: the SAME {type,data,mimeType} array on all three
+        // commands (pi/prime docs/rpc-commands.md). Absent when none — a
+        // prompt without images must not grow an empty `images` field.
+        const rpcImages = toRpcImages(request.images);
         const cmd: any = { type: reqType, message: request.prompt };
+        if (rpcImages.length > 0) cmd.images = rpcImages;
         if (reqType === 'prompt' && request.streamingBehavior) {
             cmd.streamingBehavior = request.streamingBehavior;
         }
@@ -2290,7 +2349,11 @@ export class PiAgentService {
                     title: 'SmartPi',
                     message: 'Agent 还在处理上一轮任务，这条消息已改为排队，处理完会回你。',
                 });
-                this.sendCommand({ type: 'follow_up', message: request.prompt }, 60000)
+                const followUpCmd: any = { type: 'follow_up', message: request.prompt };
+                // The requeued message is the SAME user message — its images
+                // ride along or the agent sees a dangling "请看截图".
+                if (rpcImages.length > 0) followUpCmd.images = rpcImages;
+                this.sendCommand(followUpCmd, 60000)
                     .then((second) => {
                         if (second.success) return; // queued: resolves at settled
                         fail(new Error(second.error || 'follow_up command failed'));

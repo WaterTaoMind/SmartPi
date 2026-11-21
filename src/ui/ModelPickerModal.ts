@@ -29,7 +29,13 @@ export class ModelPickerModal extends FuzzySuggestModal<AgentModelInfo> {
     getItemText(m: AgentModelInfo): string {
         const ctx = m.contextWindow ? ` ${Math.round(m.contextWindow / 1000)}k` : '';
         const r = m.reasoning ? ' reasoning' : '';
-        return `${m.provider}/${m.id} ${m.name ?? ''}${ctx}${r}`;
+        const vision = this.supportsImages(m) ? ' 图片' : '';
+        return `${m.provider}/${m.id} ${m.name ?? ''}${ctx}${r}${vision}`;
+    }
+
+    /** Catalog says this model accepts image input. */
+    private supportsImages(m: AgentModelInfo): boolean {
+        return Array.isArray(m.input) && m.input.indexOf('image') >= 0;
     }
 
     onChooseItem(m: AgentModelInfo): void {
@@ -49,6 +55,9 @@ export class ModelPickerModal extends FuzzySuggestModal<AgentModelInfo> {
         if (m.name) desc.push(m.name);
         if (m.contextWindow) desc.push(`${Math.round(m.contextWindow / 1000)}k ctx`);
         if (m.reasoning) desc.push('reasoning');
+        // The image gate points here ("换一个支持图片的模型") — make vision
+        // capability readable without opening each model.
+        if (this.supportsImages(m)) desc.push('图片');
         if (desc.length) {
             item.createDiv({ cls: 'llm-model-picker-desc', text: desc.join(' · ') });
         }

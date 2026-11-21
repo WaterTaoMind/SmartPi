@@ -44,6 +44,26 @@ const MODEL_UNAVAILABLE_RE = new RegExp([
     '欠费', '余额', '额度', '未授权',
 ].join('|'), 'i');
 
+/**
+ * Backend refusal for inline images (2026-11-21). Ranked BEFORE the
+ * model-unavailable bucket: phrases like "Images are not supported" would
+ * otherwise match its 'is not supported' rule and be reported as a dead
+ * model/key, which sends the user to the wrong fix.
+ */
+const IMAGE_UNSUPPORTED_RE = new RegExp([
+    'does not accept image input',
+    'images? (?:are|is) not supported',
+    'image input is not supported',
+    'model[^\\n]{0,40}does not support (?:images|vision)',
+].join('|'), 'i');
+
+function imageUnsupportedGuidance(raw: string, modelLabel?: string): string | null {
+    if (!IMAGE_UNSUPPORTED_RE.test(raw)) return null;
+    const who = modelLabel ? `当前模型 ${modelLabel}` : '当前模型';
+    return `${who} 不支持图片输入。请用命令面板的「切换模型…」换一个支持图片的模型` +
+        '（模型列表里标「图片」的），再发送这张图。';
+}
+
 function modelUnavailableGuidance(raw: string, modelLabel?: string): string | null {
     if (!MODEL_UNAVAILABLE_RE.test(raw)) return null;
     const who = modelLabel ? `配置的模型 ${modelLabel}` : '当前配置的模型';
@@ -74,6 +94,9 @@ function classifyAgentError(e: unknown, raw: string, binName: string, backend: A
     if (m.includes('no api key')) {
         return '未找到 API key：请在 ~/.pi/agent/auth.json 或 llm keys.json 中配置';
     }
+    // Image refusal first — see IMAGE_UNSUPPORTED_RE.
+    const imageGuidance = imageUnsupportedGuidance(raw, modelLabel);
+    if (imageGuidance) return imageGuidance;
     // Model/key/plan unusable (2026-09-11: a revoked deepseek key and an
     // expired zai plan both surfaced as raw "401 … Run /login" / "429 … plan
     // has expired" with no hint that the fix is simply to pick another model).

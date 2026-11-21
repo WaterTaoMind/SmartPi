@@ -14,6 +14,10 @@ import { AgentModelInfo, AgentThinkingLevel } from '../core/types';
 import { SessionIndex } from '../sessions/SessionIndex';
 import { friendlyAgentError } from '../utils/agentErrors';
 import { hasClipboardMention, hasNoteMention, NoteSource, resolveMentions } from '../core/noteContext';
+import {
+    defaultImageDisplay, defaultImagePrompt, extractImagesFromContent, ImageAttachment, stripImageHints,
+    toDataUrl, toRpcImages,
+} from '../core/imageInput';
 import { DECISION_ESCALATE_MS, decideNotify, NotifyContext, NotifyKind, shouldEscalateDecision } from './notificationPolicy';
 import { TaskSnapshot } from './taskBoard';
 import * as fs from 'fs';
@@ -66,6 +70,12 @@ export class LLMView extends ItemView {
     /** Monotonic run id: late deltas/stall ticks from an old run never touch the new card. */
     private runSeq = 0;
     private activeRunId = 0;
+    /**
+     * Pre-send latch: the image capability gate can await a cold agent for
+     * seconds/minutes BEFORE startNewRun() clears the composer. Without this,
+     * a second Enter during that window sends the same message twice.
+     */
+    private sending = false;
     /** Conversation name captured at run start — notification attribution. */
     private activeRunLabel = '';
     /** Conversation name shown in the tab header (see refreshTabTitle). */
@@ -404,13 +414,7 @@ export class LLMView extends ItemView {
             this.inputArea.setPromptValue(prompt);
             this.inputArea.focus();
         };
-        this.chatHistory.onRetry = (prompt) => {
-            if (this.llmService.isBusy()) {
-                new Notice('Agent 正在处理，完成后再重试');
-                return;
-            }
-            void this.startNewRun(prompt);
-        };
+        this.chatHistory.onRetry = (prompt) => { void this.retryRun(prompt); };
 
         // Session-level output list: a NON-scrolling strip above the input so
         // it stays reachable wherever the history is scrolled (the old
@@ -570,7 +574,7 @@ private replaySessionFile(file: string | null, maxRounds = 20): void {
     if (!file) { this.chatHistory.showEmptyState(); return; }
     try {
         const raw = fs.readFileSync(file, 'utf-8');
-        type Turn = { role: 'user' | 'assistant'; text: string; tools: string[]; ts: number };
+        type Turn = { role: 'user' | 'assistant'; text: string; tools: string[]; images: string[]; ts: number };
         const turns: Turn[] = [];
         for (const line of raw.split('\n')) {
             if (!line) continue;
@@ -587,13 +591,16 @@ private replaySessionFile(file: string | null, maxRounds = 20): void {
             const tools = blocks
                 .filter((b: any) => b?.type === 'toolCall')
                 .map((b: any) => String(b.name || 'tool'));
+            // Pasted screenshots land in the user message as [text?, image] —
+            // replay them as thumbnails (pure extraction, malformed blocks skip).
+            const images = extractImagesFromContent(blocks);
             if (m.role === 'user') {
-                // tool-result-only user entries carry no prose — skip them
-                if (!text) continue;
-                turns.push({ role: 'user', text, tools: [], ts: m.timestamp ?? 0 });
+                // tool-result-only user entries carry neither prose nor images
+                if (!text && images.length === 0) continue;
+                turns.push({ role: 'user', text, tools: [], images, ts: m.timestamp ?? 0 });
             } else if (m.role === 'assistant') {
                 if (!text && tools.length === 0) continue;
-                turns.push({ role: 'assistant', text, tools, ts: m.timestamp ?? 0 });
+                turns.push({ role: 'assistant', text, tools, images: [], ts: m.timestamp ?? 0 });
             }
         }
 
@@ -612,11 +619,23 @@ private replaySessionFile(file: string | null, maxRounds = 20): void {
         const showTools = this.displayMode() === 'verbose';
         for (const t of kept) {
             if (t.role === 'user') {
+                // The jsonl stores the canned agent prompt for image-only sends,
+                // and pi appends resize/conversion hints to it. Strip both
+                // before deciding whether this was an image-only message —
+                // otherwise every retina screenshot replays a technical hint.
+                const replayText = stripImageHints(t.text);
+                const imageOnly = t.images.length > 0
+                    && (!replayText || replayText === defaultImagePrompt(''));
                 this.chatHistory.addMessage({
                     id: `replay-user-${t.ts}`,
                     type: 'user',
-                    content: t.text,
+                    // Image-only messages used to disappear here; now they say
+                    // what they were instead of being skipped.
+                    content: imageOnly
+                        ? defaultImageDisplay('', t.images.length)
+                        : (replayText || defaultImageDisplay('', t.images.length)),
                     timestamp: new Date(t.ts || Date.now()),
+                    images: t.images.length > 0 ? t.images : undefined,
                 });
             } else {
                 this.chatHistory.addMessageSilent({
@@ -922,35 +941,97 @@ private deleteConversation(entry: SessionEntry): void {
 }
 
     private async sendMessage(quickQueue = false) {
-        let prompt = this.inputArea.getPromptValue().trim();
-        if (!prompt) return;
-
-        // @note → reference card (identity + metadata + summary), @note:full →
-        // explicit full body, @clipboard → full clipboard. Read sources only
-        // when the prompt actually mentions them; expansion is pure logic in
-        // src/core/noteContext.ts (offline-tested).
-        let note: NoteSource | null = null;
-        let clipboard: string | null = null;
-        if (hasNoteMention(prompt)) {
-            note = await this.readActiveNoteSource();
-            if (!note) {
-                new Notice('No active markdown note for @note');
+        // One pre-send at a time: the gate/mention reads are async and the
+        // composer is not cleared until startNewRun() runs. A duplicate
+        // Enter during a prime cold start used to send the same message twice.
+        if (this.sending) return;
+        this.sending = true;
+        try {
+            const prompt = this.inputArea.getPromptValue().trim();
+            const images = this.inputArea.getImages();
+            // Image-only messages are legitimate (the whole point of paste): the
+            // agent gets a canned "look at the screenshot" prompt, the bubble a
+            // 📷 marker. Neither text nor image → nothing to send.
+            if (!prompt && images.length === 0) return;
+            if (images.length > 0 && !(await this.imagesAllowedByModel(images))) {
+                // Blocked: the text AND the thumbnails stay in the input so the
+                // user can switch models and send again (no run was created).
                 return;
             }
-        }
-        if (hasClipboardMention(prompt)) {
-            clipboard = await this.readClipboard();
-            if (clipboard === null) return; // readClipboard already reported why
-        }
-        const { agentText, displayText } = resolveMentions(prompt, { note, clipboard });
+            const agentPrompt = prompt || defaultImagePrompt(prompt);
 
-        if (this.llmService.isBusy()) {
-            // Agent running: deliver per the picker (⚡插话 / 📌排队)
-            const behavior = quickQueue ? 'followUp' : this.inputArea.getMode();
-            await this.enqueueMessage(agentText, displayText, behavior);
-        } else {
-            await this.startNewRun(agentText, displayText);
+            // @note → reference card (identity + metadata + summary), @note:full →
+            // explicit full body, @clipboard → full clipboard. Read sources only
+            // when the prompt actually mentions them; expansion is pure logic in
+            // src/core/noteContext.ts (offline-tested).
+            let note: NoteSource | null = null;
+            let clipboard: string | null = null;
+            if (hasNoteMention(agentPrompt)) {
+                note = await this.readActiveNoteSource();
+                if (!note) {
+                    new Notice('No active markdown note for @note');
+                    return;
+                }
+            }
+            if (hasClipboardMention(agentPrompt)) {
+                clipboard = await this.readClipboard();
+                if (clipboard === null) return; // readClipboard already reported why
+            }
+            const { agentText, displayText } = resolveMentions(agentPrompt, { note, clipboard });
+            // Image-only message: the canned agent prompt must not leak into the
+            // bubble — it says 📷 截图 instead (displayText there IS the canned
+            // prompt, since resolveMentions ran on agentPrompt).
+            const bubbleText = prompt ? displayText : defaultImageDisplay('', images.length);
+
+            // startNewRun/enqueueMessage clear the composer synchronously before
+            // their first await, so the latch can be released as soon as they
+            // are invoked. Not awaiting keeps the composer usable for a
+            // steer/follow-up while the run streams (the pre-existing contract).
+            if (this.llmService.isBusy()) {
+                // Agent running: deliver per the picker (⚡插话 / 📌排队)
+                const behavior = quickQueue ? 'followUp' : this.inputArea.getMode();
+                void this.enqueueMessage(agentText, bubbleText, behavior, images);
+            } else {
+                void this.startNewRun(agentText, bubbleText, images);
+            }
+        } finally {
+            this.sending = false;
         }
+    }
+
+    /**
+     * Model capability gate for images (user decision 2026-11-21: never hand
+     * a picture to a model that will silently drop it).
+     *
+     * Only `get_available_models().input` is consulted — prime's get_state
+     * model omits `input`, so gating on it would reject every image there.
+     * 'unknown' (catalog miss / query failure) lets the send through; the
+     * backend is the final judge and a refusal is translated in agentErrors.
+     * Logs carry model ids only — never base64 or data URLs.
+     */
+    private async imagesAllowedByModel(images: ImageAttachment[]): Promise<boolean> {
+        if (images.length === 0) return true;
+        let support: { verdict: 'allow' | 'block' | 'unknown'; provider: string; id: string };
+        try {
+            // Live identity + catalog input. Using the configured model here
+            // would be wrong under prime: its daemon can revert to a different
+            // model on respawn while our settings still name the old one.
+            support = await this.llmService.getLiveModelImageSupport();
+        } catch (e) {
+            console.warn('SmartPi image gate: capability lookup failed; sending anyway', e);
+            return true;
+        }
+        if (support.verdict === 'block') {
+            new Notice(
+                `当前模型 ${support.provider}/${support.id} 不支持图片输入，图片没有发出。` +
+                '请用命令面板的「切换模型…」换一个支持图片的模型（列表里标「图片」的），再发送。'
+            );
+            return false;
+        }
+        if (support.verdict === 'unknown') {
+            console.warn(`SmartPi image gate: model catalog has no input info for ${support.provider}/${support.id}; sending anyway (backend is the final judge)`);
+        }
+        return true;
     }
 
     /**
@@ -962,7 +1043,8 @@ private deleteConversation(entry: SessionEntry): void {
      * callbacks tied to the first request, so a queued message never
      * overwrites them).
      */
-    private async enqueueMessage(prompt: string, displayText: string, behavior: 'steer' | 'followUp') {
+    private async enqueueMessage(prompt: string, displayText: string, behavior: 'steer' | 'followUp',
+        images: ImageAttachment[] = []) {
         // pi's steer/follow_up refuse slash extension commands (they cannot
         // be queued - protocol); catch that BEFORE painting a queued bubble
         // so the user is not told "已排队" for a message that gets dropped.
@@ -977,9 +1059,13 @@ private deleteConversation(entry: SessionEntry): void {
             // Bubble shows what the USER typed (📄 title / 📋 clipboard),
             // the agent still receives the expanded text.
             content: `${marker}：${displayText}`,
-            timestamp: new Date()
+            timestamp: new Date(),
+            images: images.length > 0 ? images.map((img) => toDataUrl(img)) : undefined,
         });
         this.inputArea.setPromptValue('');
+        // Queued-message images are consumed by this send (the attachments
+        // are now on the wire, and the bubble keeps its own data URLs).
+        if (images.length > 0) this.inputArea.clearImages();
         // Wording follows the RPC contract (prime docs/rpc.md:55): a steer is
         // delivered after the CURRENT TOOL BATCH finishes — it rewrites the
         // plan, it does NOT interrupt a running tool (the 2026-09-02 incident:
@@ -991,6 +1077,7 @@ private deleteConversation(entry: SessionEntry): void {
         this.llmService.sendRequest({
             prompt,
             streamingBehavior: behavior,
+            images: images.length > 0 ? toRpcImages(images) : undefined,
             // Stream/tool callbacks are intentionally omitted: the run's
             // callbacks belong to the first prompt and stay attached to it.
             // Dialog/notify still forwarded in case the queued message is the
@@ -1005,7 +1092,23 @@ private deleteConversation(entry: SessionEntry): void {
         });
     }
 
-    private async startNewRun(prompt: string, displayText: string = prompt) {
+    /** Shared retry path: refuses mid-run, then re-sends with the original
+     *  attachment set (images are memory-only — a retry without them would
+     *  send the canned "look at the screenshot" prompt with no picture). */
+    private async retryRun(prompt: string, displayText?: string, images?: ImageAttachment[]): Promise<void> {
+        if (this.llmService.isBusy()) {
+            new Notice('Agent 正在处理，完成后再重试');
+            return;
+        }
+        // Same gate as a fresh send: switching to a text-only model and then
+        // pressing ↻ on an image run must not bypass the "never silently drop
+        // the picture" rule.
+        if (images && images.length > 0 && !(await this.imagesAllowedByModel(images))) return;
+        await this.startNewRun(prompt, displayText, images);
+    }
+
+    private async startNewRun(prompt: string, displayText: string = prompt,
+        images: ImageAttachment[] = []) {
         let streamingEl: HTMLElement | null = null;
         // Deliverable C: vault listeners for the live output list, torn down
         // in `finally` so collection never outlives the run (增量、非轮询).
@@ -1040,11 +1143,15 @@ private deleteConversation(entry: SessionEntry): void {
                 id: `user-${Date.now()}`,
                 type: 'user',
                 content: displayText,
-                timestamp: new Date()
+                timestamp: new Date(),
+                images: images.length > 0 ? images.map((img) => toDataUrl(img)) : undefined,
             });
             // Clear the input immediately so the user sees the send took effect
             // and can type a follow-up (steer/followUp) while the run streams.
+            // The gate already ran, so these images are on their way out; the
+            // bubble holds its own copy for display/replay.
             this.inputArea.setPromptValue('');
+            if (images.length > 0) this.inputArea.clearImages();
 
             // Streaming assistant card (chat style: no mode badge)
             streamingEl = this.chatHistory.addProgressMessage('', 'chat');
@@ -1092,6 +1199,7 @@ private deleteConversation(entry: SessionEntry): void {
 
             const request: LLMRequest = {
                 prompt,
+                images: images.length > 0 ? toRpcImages(images) : undefined,
                 signal: this.currentAbortController.signal,
                 onStreamChunk: (chunk: string) => {
                     if (!isCurrent()) return;
@@ -1189,7 +1297,10 @@ private deleteConversation(entry: SessionEntry): void {
             await this.chatHistory.finalizeRunCard(streamingEl, finalText);
             this.chatHistory.addActionButtonsToMessage(streamingEl, finalText);
             // Writing-flow recoverability: one-click resend of the same prompt.
-            this.chatHistory.addRetryButton(streamingEl, prompt, '↻ 重新生成');
+            this.chatHistory.addRetryButton(streamingEl, prompt, '↻ 重新生成',
+                images.length > 0
+                    ? () => this.retryRun(prompt, displayText, images)
+                    : undefined);
 
             // Completion notification, AFTER the UI is truly done: the run card
             // is finalized and any extension widget (final-summary's card) has
@@ -1242,7 +1353,10 @@ private deleteConversation(entry: SessionEntry): void {
                 // Non-cancel failures are one-click recoverable (long writing
                 // outputs must not require retyping). Cancel needs no retry.
                 if (error.name !== 'AbortError') {
-                    this.chatHistory.addRetryButton(streamingEl, prompt);
+                    this.chatHistory.addRetryButton(streamingEl, prompt, '↻ 重试',
+                        images.length > 0
+                            ? () => this.retryRun(prompt, displayText, images)
+                            : undefined);
                 }
             }
             if (error.name === 'AbortError') {

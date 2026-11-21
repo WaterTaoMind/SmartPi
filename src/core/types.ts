@@ -132,9 +132,23 @@ export interface ChatMessage {
     };
 }
 
+/**
+ * One inline image on the RPC wire (pi/prime `images` field). Exactly the
+ * three keys the protocol accepts — UI-only metadata (name/size) must never
+ * reach the agent (see src/core/imageInput.ts toRpcImages).
+ */
+export interface RpcImage {
+    type: 'image';
+    /** base64 WITHOUT the `data:<mime>;base64,` prefix. */
+    data: string;
+    mimeType: string;
+}
+
 export interface LLMRequest {
     prompt: string;
     signal?: AbortSignal;
+    /** Inline images attached to THIS message (prompt/steer/follow_up). */
+    images?: RpcImage[];
     /**
      * How to deliver this message when the agent is already running:
      * - 'steer': queue for delivery after the current tool batch, before the next LLM call
@@ -181,6 +195,19 @@ export interface AgentModelInfo {
     contextWindow?: number;
     /** True when the model supports thinking/effort tiers. */
     reasoning?: boolean;
+    /**
+     * Modalities the model accepts (pi's `input`, e.g. ['text','image']).
+     * The ONLY reliable capability source: prime's get_state model omits it.
+     */
+    input?: string[];
+}
+
+/** Image-capability verdict for the model the agent is CURRENTLY running. */
+export interface ImageSupportInfo {
+    verdict: 'allow' | 'block' | 'unknown';
+    /** Live model identity from get_state (fallback: configured model). */
+    provider: string;
+    id: string;
 }
 
 /**
