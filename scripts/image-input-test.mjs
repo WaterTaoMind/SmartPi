@@ -239,6 +239,17 @@ testCase('clipboard-falls-back-to-files', () => {
     const out = m.extractClipboardImages([], [file('image/gif', 'a.gif'), file('text/plain', 'b.txt')]);
     eq(out.map((f) => f.name), ['a.gif']);
 });
+testCase('drop-files-extract-images-only', () => {
+    // Drop reuses the same extractor: images are admitted, non-images are
+    // left to Obsidian's default (the DOM glue lives in InputArea).
+    const out = m.extractClipboardImages([], [
+        file('image/png', 'shot.png'),
+        file('application/pdf', 'doc.pdf'),
+        file('text/plain', 'notes.txt'),
+    ]);
+    eq(out.map((f) => f.name), ['shot.png']);
+    eq(m.firstUnsupportedImageMime([], [file('image/svg+xml', 'x.svg')]), 'image/svg+xml');
+});
 
 // ⑩ pi image hints (persisted in the session jsonl) ---------------------
 testCase('strip-image-hints-dimension-note', () => {

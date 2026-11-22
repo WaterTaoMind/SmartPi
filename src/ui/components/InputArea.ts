@@ -41,6 +41,8 @@ export class InputArea {
     /** In-memory pasted images for the NEXT message (never persisted). */
     private images: ImageAttachment[] = [];
     private imagePreviewsEl: HTMLElement;
+    /** dragenter depth counter (child transitions must not clear the cue). */
+    private dragDepth = 0;
 
     // Inline "/" command suggestions (pure logic in ../commandSuggest).
     private slashPopup = new CommandSuggestPopup();
@@ -82,7 +84,7 @@ export class InputArea {
             cls: 'llm-unified-prompt-input',
             attr: {
                 rows: '2',
-                placeholder: 'Message SmartPi…  (Enter to send · Shift+Enter for newline · 可直接粘贴截图 · @note 引用 / @note:full 全文 · /命令)'
+                placeholder: 'Message SmartPi…  (Enter to send · Shift+Enter for newline · 可粘贴/拖入截图 · @note 引用 / @note:full 全文 · /命令)'
             }
         });
 
@@ -208,9 +210,9 @@ export class InputArea {
         this.promptInput.addEventListener('focusout', () => this.closeSlashPopup());
         this.slashPopup.onPick = (command) => this.acceptSlashCommand(command);
 
-        // Screenshot paste (the ONLY image entry point — no button, no drop,
-        // no file picker). An event carrying no supported image is not
-        // touched, so plain-text paste keeps working unchanged.
+        // Screenshot paste — the primary image entry point (no button, no
+        // file picker). An event carrying no supported image is not touched,
+        // so plain-text paste keeps working unchanged.
         this.promptInput.addEventListener('paste', (e: ClipboardEvent) => {
             const data = e.clipboardData;
             if (!data) return;
@@ -253,6 +255,63 @@ export class InputArea {
                 this.addImages([fromClipboard]);
             }
         });
+
+        // Image files dropped onto the input area. Same admission gate as
+        // paste (mime / 25MB / 4 images); non-image drops are left to
+        // Obsidian's default handling. Dragenter/leave use a depth counter so
+        // moving across the tray/controls does not flicker the cue.
+        this.container.addEventListener('dragenter', (e: DragEvent) => {
+            if (!this.isFileDrag(e)) return;
+            e.preventDefault();
+            this.dragDepth++;
+            this.promptInput.addClass('drag-over');
+        });
+        this.container.addEventListener('dragover', (e: DragEvent) => {
+            if (!this.isFileDrag(e)) return;
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        });
+        this.container.addEventListener('dragleave', () => {
+            if (this.dragDepth === 0) return;
+            this.dragDepth--;
+            if (this.dragDepth === 0) this.promptInput.removeClass('drag-over');
+        });
+        this.container.addEventListener('drop', (e: DragEvent) => this.handleImageDrop(e));
+    }
+
+    /** A drag that carries files (the only kind we can inspect on dragover). */
+    private isFileDrag(e: DragEvent): boolean {
+        const types = e.dataTransfer?.types;
+        if (!types) return false;
+        return Array.prototype.indexOf.call(types, 'Files') >= 0;
+    }
+
+    /**
+     * Drop = file-based convenience path. Reuses the paste admission rules;
+     * an unsupported IMAGE is explained, while non-image files are not
+     * intercepted at all.
+     */
+    private handleImageDrop(e: DragEvent): void {
+        this.dragDepth = 0;
+        this.promptInput.removeClass('drag-over');
+        const dt = e.dataTransfer;
+        if (!dt) return;
+        const files = Array.prototype.slice.call(dt.files || []) as ClipboardFileLike[];
+        if (files.length === 0) return;
+        const images = extractClipboardImages([], files);
+        const unsupported = firstUnsupportedImageMime([], files);
+        if (images.length === 0) {
+            if (unsupported) {
+                e.preventDefault();
+                new Notice(`不支持的图片格式（${unsupported}）。支持 png / jpeg / gif / webp / bmp`);
+            }
+            return; // no image: leave the drop to Obsidian's default
+        }
+        e.preventDefault();
+        if (unsupported) {
+            new Notice(`不支持的图片格式（${unsupported}），只添加了支持的图片`);
+        }
+        void this.addImageFiles(images);
     }
 
     /** Inject the command list (getAgentCommands) for inline "/" suggestions. */
@@ -521,7 +580,7 @@ export class InputArea {
             this.sendButton.setAttribute('data-tooltip', '停止当前任务');
             this.sendButton.classList.add('llm-button-processing');
             this.modeToggleEl.style.display = '';
-            this.promptInput.setAttribute('placeholder', '输入指令，Enter 发送…（可直接粘贴截图）');
+            this.promptInput.setAttribute('placeholder', '输入指令，Enter 发送…（可粘贴/拖入截图）');
             this.renderStatus();
         } else {
             this.sendButton.innerHTML = SendIcon;
@@ -529,7 +588,7 @@ export class InputArea {
             this.sendButton.classList.remove('llm-button-processing');
             this.modeToggleEl.style.display = 'none';
             this.promptInput.setAttribute('placeholder',
-                'Message SmartPi…  (Enter to send · Shift+Enter for newline · 可直接粘贴截图 · @note 引用 / @note:full 全文 · /命令)');
+                'Message SmartPi…  (Enter to send · Shift+Enter for newline · 可粘贴/拖入截图 · @note 引用 / @note:full 全文 · /命令)');
             this.statusEl.empty();
         }
     }
