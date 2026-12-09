@@ -28,6 +28,34 @@ export function collapseWhitespace(value: string): string {
 }
 
 /**
+ * Reduce inline Markdown to the readable text a single-line card header can
+ * show (Render2-Polish). Bold/italic markers, inline-code backticks and
+ * `[label](url)` links are removed while their words survive.
+ *
+ * This is ONLY for the collapsed one-line title. Expanded summaries and
+ * explanations keep the raw source and are rendered by Obsidian's
+ * `MarkdownRenderer` — never feed this function's output to the body.
+ */
+export function stripInlineMarkdown(value: string): string {
+    let text = String(value || '');
+    // Images: ![alt](src) → alt
+    text = text.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+    // Links: [label](target) → label
+    text = text.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+    // Inline code: `code` / ``code`` → code
+    text = text.replace(/`([^`\n]*)`/g, '$1');
+    // Bold: **x** / __x__
+    text = text.replace(/\*\*([^*\n]+)\*\*/g, '$1');
+    text = text.replace(/__([^_\n]+)__/g, '$1');
+    // Italic: *x* / _x_. Word-boundary guarded so `snake_case` survives.
+    text = text.replace(/(^|[^\w*])\*(\S(?:[^*\n]*?\S)?)\*(?!\w)/g, '$1$2');
+    text = text.replace(/(^|[^\w_])_(\S(?:[^_\n]*?\S)?)_(?!\w)/g, '$1$2');
+    // Unbalanced model output: never leak the markers into the header.
+    text = text.replace(/\*\*?/g, '').replace(/__/g, '').replace(/`/g, '');
+    return collapseWhitespace(text);
+}
+
+/**
  * Sentence splitter for Chinese/English summaries. We intentionally do not
  * split on "." unless it ends a word ("v1.2" must stay intact).
  */

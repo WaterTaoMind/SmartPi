@@ -22,7 +22,7 @@ import {
     TurnDiagram,
 } from './types';
 import { DEFAULT_BRIEFER_SETTINGS, normalizeBrieferSettings } from './settings';
-import { charLength, suggestionDisplayText } from './text';
+import { charLength, stripInlineMarkdown, suggestionDisplayText } from './text';
 
 export const UI_WINDOW = LIMITS.uiWindow;
 
@@ -72,9 +72,11 @@ export function firstSentence(text: string, max = 80): string {
     return charLength(sentence) > max ? sentence.slice(0, max - 1) + '…' : sentence;
 }
 
-/** Collapsed header: `第 N 轮 · <summary 第一句>`. */
+/** Collapsed header: `第 N 轮 · <summary 第一句>` (inline Markdown removed). */
 export function cardTitle(card: BrieferTurnCard): string {
-    const head = firstSentence(card.summary);
+    // The one-line header is plain text; the expanded body keeps the raw
+    // summary and is rendered by MarkdownRenderer (Render2-Polish).
+    const head = firstSentence(stripInlineMarkdown(card.summary));
     return `第 ${card.turnIndex} 轮${head ? ' · ' + head : ''}`;
 }
 
