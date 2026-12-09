@@ -275,6 +275,60 @@ if (FIXTURE === 'prompt-files') {
             assert.equal(actual, expected, `${file} version not recorded`);
         }
     });
+
+    // Default install (task card 2026-12-09): the HOST, not __dirname, tells
+    // the engine where the plugin lives. `<pluginDir>/prompts` must win;
+    // Obsidian's bundle resolves __dirname to electron.asar/renderer.
+    const pluginDir = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpi-plugin-dir-'));
+    fs.mkdirSync(path.join(pluginDir, 'prompts'));
+    for (const file of ['summary.md', 'decision.md']) {
+        fs.copyFileSync(path.join(PROMPTS_DIR, file), path.join(pluginDir, 'prompts', file));
+    }
+    const previousEnv = process.env.SMARTPI_BRIEFER_PROMPTS_DIR;
+    delete process.env.SMARTPI_BRIEFER_PROMPTS_DIR;
+    try {
+        check('plugin dir resolution picks <plugin>/prompts', () => {
+            assert.equal(core.resolvePromptsDir(pluginDir), path.join(pluginDir, 'prompts'));
+        });
+        check('plugin dir resolution falls back to <plugin>/src/briefer/core/prompts', () => {
+            const devPlugin = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpi-dev-plugin-'));
+            const nested = path.join(devPlugin, 'src', 'briefer', 'core', 'prompts');
+            fs.mkdirSync(nested, { recursive: true });
+            for (const file of ['summary.md', 'decision.md']) {
+                fs.copyFileSync(path.join(PROMPTS_DIR, file), path.join(nested, file));
+            }
+            assert.equal(core.resolvePromptsDir(devPlugin), nested);
+        });
+        const hostStore = memoryStore();
+        const hostEngine = new core.BrieferEngine({
+            store: hostStore,
+            runner: makeRunner(),
+            config: {},
+            settings: { enabled: true, summaryModel: 'G', decisionModel: 'G', fallbackModel: 'F' },
+            pluginDir,
+            now: () => 1000,
+        });
+        await hostEngine.handleTurn(delta(1, 'FINAL-FROM-PLUGIN-DIR'));
+        const hostState = hostStore.files.get('conv-p2');
+        check('default plugin-dir run records source=file and the file hash', () => {
+            const summary = core.loadPromptTemplate('summary', path.join(pluginDir, 'prompts'));
+            const decision = core.loadPromptTemplate('decision', path.join(pluginDir, 'prompts'));
+            assert.equal(hostState.promptSourceSummary, 'file');
+            assert.equal(hostState.promptSourceDecision, 'file');
+            assert.equal(hostState.promptVersionSummary, summary.version);
+            assert.equal(hostState.promptVersionDecision, decision.version);
+            assert.equal(hostState.promptsDir, path.join(pluginDir, 'prompts'));
+            assert.equal(hostState.promptFilePathSummary, path.join(pluginDir, 'prompts', 'summary.md'));
+            assert.equal(hostState.promptFilePathDecision, path.join(pluginDir, 'prompts', 'decision.md'));
+        });
+        check('env override still wins over the plugin dir', () => {
+            process.env.SMARTPI_BRIEFER_PROMPTS_DIR = PROMPTS_DIR;
+            assert.equal(core.resolvePromptsDir(pluginDir), PROMPTS_DIR);
+        });
+    } finally {
+        if (previousEnv === undefined) delete process.env.SMARTPI_BRIEFER_PROMPTS_DIR;
+        else process.env.SMARTPI_BRIEFER_PROMPTS_DIR = previousEnv;
+    }
 }
 
 if (failures.length > 0) {

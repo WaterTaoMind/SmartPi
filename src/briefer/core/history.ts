@@ -343,6 +343,15 @@ export function migrateState(raw: any, settingsFallback?: BrieferSettings): Brie
             : [],
         promptVersionSummary: typeof raw.promptVersionSummary === 'string' ? raw.promptVersionSummary : null,
         promptVersionDecision: typeof raw.promptVersionDecision === 'string' ? raw.promptVersionDecision : null,
+        promptSourceSummary: raw.promptSourceSummary === 'file' || raw.promptSourceSummary === 'builtin'
+            ? raw.promptSourceSummary
+            : null,
+        promptSourceDecision: raw.promptSourceDecision === 'file' || raw.promptSourceDecision === 'builtin'
+            ? raw.promptSourceDecision
+            : null,
+        promptFilePathSummary: typeof raw.promptFilePathSummary === 'string' ? raw.promptFilePathSummary : null,
+        promptFilePathDecision: typeof raw.promptFilePathDecision === 'string' ? raw.promptFilePathDecision : null,
+        promptsDir: typeof raw.promptsDir === 'string' ? raw.promptsDir : null,
         settings,
         updatedAt: Number(raw.updatedAt) || Date.now(),
     };
@@ -361,6 +370,11 @@ export function emptyState(conversationId: string, now: number, settings?: Brief
         recentFinalTexts: [],
         promptVersionSummary: null,
         promptVersionDecision: null,
+        promptSourceSummary: null,
+        promptSourceDecision: null,
+        promptFilePathSummary: null,
+        promptFilePathDecision: null,
+        promptsDir: null,
         settings: normalizeBrieferSettings(settings || DEFAULT_BRIEFER_SETTINGS),
         updatedAt: now,
     };

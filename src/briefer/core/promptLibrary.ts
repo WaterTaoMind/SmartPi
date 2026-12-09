@@ -131,19 +131,33 @@ export function promptVersion(text: string): string {
 
 /**
  * Resolution order:
- * 1. explicit `dir` (tests, or a host that ships prompts elsewhere)
- * 2. `SMARTPI_BRIEFER_PROMPTS_DIR`
- * 3. `<bundle dir>/prompts` (source run: src/briefer/core/prompts)
- * 4. `<bundle dir>/src/briefer/core/prompts` (bundled main.js at plugin root)
+ * 1. `SMARTPI_BRIEFER_PROMPTS_DIR` (test/dev override, product-independent)
+ * 2. `<plugin dir>/prompts` (shipped with the plugin; default install)
+ * 3. `<plugin dir>/src/briefer/core/prompts` (dev / repo checkout)
+ * 4. `<bundle dir>/prompts` (core fallback; source runs)
+ * 5. `<bundle dir>/src/briefer/core/prompts` (core fallback; bundled main.js)
+ *
+ * `pluginDir` is `Plugin.manifest.dir` supplied by the host. It MUST come
+ * before `__dirname`: the Obsidian bundle's `__dirname` is
+ * `electron.asar/renderer`, which never contains the plugin's prompt files
+ * (Prompt2-E2E defect, 2026-12-09). An explicit prompts directory (tests /
+ * host config) is resolved by the caller before this function is reached and
+ * therefore still wins over the environment variable.
  */
-export function resolvePromptsDir(explicit?: string): string {
-    if (explicit) return explicit;
+export function resolvePromptsDir(pluginDir?: string): string {
     const fromEnv = process.env.SMARTPI_BRIEFER_PROMPTS_DIR;
     if (fromEnv) return fromEnv;
-    const candidates = [
+    const candidates: string[] = [];
+    if (pluginDir) {
+        candidates.push(
+            path.join(pluginDir, 'prompts'),
+            path.join(pluginDir, 'src', 'briefer', 'core', 'prompts'),
+        );
+    }
+    candidates.push(
         path.join(__dirname, 'prompts'),
         path.join(__dirname, 'src', 'briefer', 'core', 'prompts'),
-    ];
+    );
     for (const candidate of candidates) {
         try {
             if (fs.existsSync(path.join(candidate, PROMPT_FILENAMES.summary))) return candidate;
@@ -181,7 +195,10 @@ export function stripPromptFrontmatter(text: string): string {
 }
 
 export function loadPromptTemplate(kind: PromptKind, dir?: string): PromptTemplate {
-    const promptsDir = resolvePromptsDir(dir);
+    // `dir` is already a concrete prompts directory (the engine resolves it
+    // once at construction). Re-resolving it here would append `/prompts`
+    // again and silently fall back to builtin.
+    const promptsDir = dir || resolvePromptsDir();
     const filePath = path.join(promptsDir, PROMPT_FILENAMES[kind]);
     let text = '';
     let error: string | null = null;

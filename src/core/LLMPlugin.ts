@@ -1,4 +1,5 @@
 import { Plugin, WorkspaceLeaf, WorkspaceSplit } from 'obsidian';
+import * as path from 'path';
 import { LLMPluginSettings, DEFAULT_SETTINGS } from './types';
 import { LLMView } from '../ui/LLMView';
 import { LLMSettingTab } from '../ui/SettingsTab';
@@ -73,7 +74,14 @@ export class LLMPlugin extends Plugin {
         this.sessionStore = new SessionStore(this);
         // Briefer is INLINE (one card per turn, anchored in the chat). The
         // bridge owns generation + UI-only persistence; panels paint it.
-        this.brieferBridge = new BrieferBridge(this.app, this.settings.briefer);
+        // Prompt files ship inside the plugin directory. `manifest.dir` is the
+        // only stable path there: the bundled `__dirname` is
+        // `electron.asar/renderer` (Prompt2-E2E defect, 2026-12-09).
+        // NOTE: manifest.dir is VAULT-RELATIVE (".obsidian/plugins/smartpi"),
+        // so resolve it against the vault base path before handing it over.
+        this.brieferBridge = new BrieferBridge(this.app, this.settings.briefer, {}, undefined, {
+            pluginDir: this.pluginDirPath(),
+        });
 
         this.addSettingTab(new LLMSettingTab(this.app, this));
         this.registerView('llm-view', (leaf) => new LLMView(leaf, this));
@@ -246,6 +254,14 @@ export class LLMPlugin extends Plugin {
     private vaultPath(): string {
         const adapter: any = this.app.vault.adapter;
         return adapter?.basePath ?? '';
+    }
+
+    /** Absolute plugin directory (`manifest.dir` is vault-relative). */
+    private pluginDirPath(): string {
+        const base = this.vaultPath();
+        const dir = this.manifest.dir;
+        if (!dir) return base;
+        return path.isAbsolute(dir) ? dir : path.resolve(base, dir);
     }
 
     registerPanel(view: LLMView): SmartPiPanel {

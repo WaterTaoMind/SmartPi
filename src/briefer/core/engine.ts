@@ -45,6 +45,13 @@ export interface BrieferEngineOptions {
     onUpdate?: (state: BrieferConversationState, phase: BrieferPhase) => void;
     /** Prompt directory override; defaults to the bundled/core prompts dir. */
     promptsDir?: string;
+    /**
+     * Plugin root (`Plugin.manifest.dir`). The prompt library resolves
+     * `<pluginDir>/prompts` / `<pluginDir>/src/briefer/core/prompts` before
+     * falling back to `__dirname` (which is `electron.asar/renderer` inside
+     * Obsidian and never contains the shipped prompt files).
+     */
+    pluginDir?: string;
 }
 
 interface ModelResult<T> {
@@ -77,7 +84,7 @@ export class BrieferEngine {
         this.settings = normalizeBrieferSettings(options.settings || DEFAULT_BRIEFER_SETTINGS);
         this.now = options.now || (() => Date.now());
         this.onUpdate = options.onUpdate;
-        this.promptsDir = options.promptsDir || options.config.promptsDir || resolvePromptsDir();
+        this.promptsDir = options.promptsDir || options.config.promptsDir || resolvePromptsDir(options.pluginDir);
         this.applyModelPools();
     }
 
@@ -233,6 +240,8 @@ export class BrieferEngine {
                     diagramAt: summaryAt,
                     summaryModel: result.brief.model,
                     promptVersionSummary: result.promptVersion,
+                    promptSourceSummary: result.promptSource,
+                    promptFilePathSummary: result.promptFilePath,
                 }, 'summary', { messageId: delta.lastMessageId });
                 return result.brief;
             })();
@@ -248,6 +257,8 @@ export class BrieferEngine {
                     decisionModel: result.brief.model,
                     brieferCid: result.cid,
                     promptVersionDecision: result.promptVersion,
+                    promptSourceDecision: result.promptSource,
+                    promptFilePathDecision: result.promptFilePath,
                 }, 'done', { messageId: delta.lastMessageId });
                 return result.brief;
             })();
@@ -322,6 +333,10 @@ export class BrieferEngine {
             brieferCid?: string | null;
             promptVersionSummary?: string;
             promptVersionDecision?: string;
+            promptSourceSummary?: 'file' | 'builtin';
+            promptSourceDecision?: 'file' | 'builtin';
+            promptFilePathSummary?: string | null;
+            promptFilePathDecision?: string | null;
         },
         phase: BrieferPhase,
         base?: { messageId: string; userText?: string },
@@ -334,6 +349,10 @@ export class BrieferEngine {
                 brieferCid,
                 promptVersionSummary,
                 promptVersionDecision,
+                promptSourceSummary,
+                promptSourceDecision,
+                promptFilePathSummary,
+                promptFilePathDecision,
                 fallback,
                 provisional,
                 ...cardPatch
@@ -372,6 +391,11 @@ export class BrieferEngine {
             if (brieferCid !== undefined) state.brieferCid = brieferCid;
             if (promptVersionSummary !== undefined) state.promptVersionSummary = promptVersionSummary;
             if (promptVersionDecision !== undefined) state.promptVersionDecision = promptVersionDecision;
+            if (promptSourceSummary !== undefined) state.promptSourceSummary = promptSourceSummary;
+            if (promptSourceDecision !== undefined) state.promptSourceDecision = promptSourceDecision;
+            if (promptFilePathSummary !== undefined) state.promptFilePathSummary = promptFilePathSummary;
+            if (promptFilePathDecision !== undefined) state.promptFilePathDecision = promptFilePathDecision;
+            state.promptsDir = this.promptsDir;
             state.settings = { ...this.settings };
             state.updatedAt = this.now();
             await this.store.write(conversationId, state);
@@ -390,7 +414,7 @@ export class BrieferEngine {
     private async generateTurn(
         delta: TurnDelta,
         deadline: number,
-    ): Promise<{ brief: TurnBrief; promptVersion: string }> {
+    ): Promise<{ brief: TurnBrief; promptVersion: string; promptSource: 'file' | 'builtin'; promptFilePath: string | null }> {
         const template = loadPromptTemplate('summary', this.promptsDir);
         this.warnPromptOnce('summary', template.error);
         const { deliverable } = splitTurn(delta);
@@ -413,12 +437,22 @@ export class BrieferEngine {
                 if (!raw) continue;
                 const brief = normalizeTurnBrief(raw, delta, this.now(), model);
                 if (brief.fallback && countSentences(brief.summary) === 0) continue;
-                return { brief, promptVersion: template.version };
+                return {
+                    brief,
+                    promptVersion: template.version,
+                    promptSource: template.source,
+                    promptFilePath: template.filePath,
+                };
             } catch {
                 // try the next model (primary → fallback)
             }
         }
-        return { brief: fallbackTurnBrief(delta, this.now()), promptVersion: template.version };
+        return {
+            brief: fallbackTurnBrief(delta, this.now()),
+            promptVersion: template.version,
+            promptSource: template.source,
+            promptFilePath: template.filePath,
+        };
     }
 
     private async generateDecision(
@@ -426,7 +460,7 @@ export class BrieferEngine {
         state: BrieferConversationState,
         previousFinalTexts: string[],
         deadline: number,
-    ): Promise<{ brief: DecisionBrief; cid: string | null; promptVersion: string }> {
+    ): Promise<{ brief: DecisionBrief; cid: string | null; promptVersion: string; promptSource: 'file' | 'builtin'; promptFilePath: string | null }> {
         const template = loadPromptTemplate('decision', this.promptsDir);
         this.warnPromptOnce('decision', template.error);
         const { deliverable } = splitTurn(delta);
@@ -485,6 +519,8 @@ export class BrieferEngine {
                     brief: continued.value,
                     cid: continued.conversationId,
                     promptVersion: template.version,
+                    promptSource: template.source,
+                    promptFilePath: template.filePath,
                 };
             }
         }
@@ -495,12 +531,16 @@ export class BrieferEngine {
                 brief: seeded.value,
                 cid: seeded.conversationId,
                 promptVersion: template.version,
+                promptSource: template.source,
+                promptFilePath: template.filePath,
             };
         }
         return {
             brief: fallbackDecisionBrief(delta, this.now()),
             cid: null,
             promptVersion: template.version,
+            promptSource: template.source,
+            promptFilePath: template.filePath,
         };
     }
 }

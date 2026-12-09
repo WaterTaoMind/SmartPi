@@ -33,13 +33,28 @@ export interface BrieferPanelSink {
     brieferStateChanged(state: BrieferConversationState): void;
 }
 
+export interface BrieferBridgeHostOptions {
+    /**
+     * Plugin root (`Plugin.manifest.dir`). Prompt files ship inside the
+     * plugin directory; without it `__dirname` points into
+     * `electron.asar/renderer` and the engine silently uses built-in prompts.
+     */
+    pluginDir?: string;
+}
+
 export class BrieferBridge {
     readonly engine: BrieferEngine;
     private store: VaultBrieferStore;
     private config: BrieferConfig;
     private sinks = new Set<BrieferPanelSink>();
 
-    constructor(app: App, settings?: BrieferSettings, configOverrides: Partial<BrieferConfig> = {}, runner?: LlmRunner) {
+    constructor(
+        app: App,
+        settings?: BrieferSettings,
+        configOverrides: Partial<BrieferConfig> = {},
+        runner?: LlmRunner,
+        host: BrieferBridgeHostOptions = {},
+    ) {
         // Keep every Briefer artifact under <vault>/.smartpi/briefer — the
         // llm conversation log included. Using the user's shared logs.db
         // made the two calls queue behind an 885MB SQLite file.
@@ -55,6 +70,7 @@ export class BrieferBridge {
             runner: runner || new CliLlmRunner(this.config),
             config: this.config,
             settings: normalizeBrieferSettings(settings || DEFAULT_BRIEFER_SETTINGS),
+            pluginDir: host.pluginDir,
             onUpdate: (state, phase) => this.broadcast(state, phase),
         });
     }

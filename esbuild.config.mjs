@@ -2,6 +2,24 @@ import esbuild from "esbuild";
 import process from "process";
 import builtins from "builtin-modules";
 import path from "path";
+import fs from "fs";
+
+/**
+ * Ship the editable Briefer prompts next to the bundle. The host resolves
+ * `<plugin dir>/prompts` (Plugin.manifest.dir); `__dirname` inside Obsidian is
+ * `electron.asar/renderer`, so a bundle-only path can never work.
+ * `prompts/` is a build artifact and is gitignored.
+ */
+function copyBrieferPrompts() {
+    const srcDir = path.resolve("src/briefer/core/prompts");
+    const outDir = path.resolve("prompts");
+    fs.mkdirSync(outDir, { recursive: true });
+    for (const name of fs.readdirSync(srcDir)) {
+        if (!name.endsWith(".md")) continue;
+        fs.copyFileSync(path.join(srcDir, name), path.join(outDir, name));
+    }
+    console.log(`[prompts] copied ${fs.readdirSync(outDir).filter((n) => n.endsWith(".md")).length} files to ${outDir}`);
+}
 
 const banner =
 `/*
@@ -61,4 +79,6 @@ esbuild.build({
     treeShaking: true,
     outfile: "main.js",
     resolveExtensions: ['.ts', '.js'],
+}).then(() => {
+    copyBrieferPrompts();
 }).catch(() => process.exit(1));

@@ -230,6 +230,16 @@ export interface BrieferConversationState {
     promptVersionSummary: string | null;
     /** SHA-256 prefix of the effective decision.md used for this conversation. */
     promptVersionDecision: string | null;
+    /** Whether the summary prompt came from a file or the built-in fallback. */
+    promptSourceSummary: 'file' | 'builtin' | null;
+    /** Whether the decision prompt came from a file or the built-in fallback. */
+    promptSourceDecision: 'file' | 'builtin' | null;
+    /** Absolute file the summary prompt was read from (null when builtin). */
+    promptFilePathSummary: string | null;
+    /** Absolute file the decision prompt was read from (null when builtin). */
+    promptFilePathDecision: string | null;
+    /** Resolved prompt directory used for this conversation (diagnostics). */
+    promptsDir: string | null;
     /** Settings snapshot used for this conversation's generations. */
     settings: BrieferSettings;
     updatedAt: number;
