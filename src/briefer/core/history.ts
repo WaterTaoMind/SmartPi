@@ -148,6 +148,8 @@ export interface BrieferCardRenderModel {
     /** Deterministic first paint still waiting for the model summary. */
     provisional: boolean;
     fallback: boolean;
+    /** Host's Mermaid-trust switch; changing it re-runs diagram rendering. */
+    mermaidTrust?: boolean;
     createdAt: number;
 }
 

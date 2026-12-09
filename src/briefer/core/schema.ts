@@ -58,6 +58,144 @@ function headerFor(type: DiagramType): string {
     return 'flowchart TD';
 }
 
+/**
+ * Split a mindmap body into top-level tokens, ignoring whitespace inside
+ * node shapes. `root((A)) child` → ["root((A))", "child"].
+ */
+function splitMindmapTokens(body: string): string[] {
+    const tokens: string[] = [];
+    let current = '';
+    let depth = 0;
+    for (const ch of body) {
+        if (ch === '(' || ch === '[' || ch === '{') depth++;
+        else if (ch === ')' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+        if (/\s/.test(ch) && depth === 0) {
+            if (current.trim()) tokens.push(current.trim());
+            current = '';
+        } else {
+            current += ch;
+        }
+    }
+    if (current.trim()) tokens.push(current.trim());
+    return tokens;
+}
+
+/**
+ * Mermaid rejects `mindmap root((X))` on one line: every mindmap node needs
+ * its own indented line. Models routinely emit the one-line form (task card
+ * 范围 3 / 已知线索), so the host rewrites it before rendering. Idempotent.
+ */
+export function normalizeMermaidLayout(rawCode: string): string {
+    const text = stripFences(safeString(rawCode));
+    const lines = text.split(/\r?\n/);
+    const first = (lines[0] || '').trim();
+    if (!/^mindmap\b/.test(first)) return text;
+    const body = first.replace(/^mindmap\b/, '').trim();
+    if (!body) return text;
+    const tokens = splitMindmapTokens(body);
+    if (tokens.length === 0) return text;
+    lines[0] = 'mindmap';
+    lines.splice(1, 0, ...tokens.map((token, index) => (index === 0 ? '  ' : '    ') + token));
+    return lines.join('\n').trim();
+}
+
+/**
+ * The single entry point the renderer uses: exactly one (unfenced) block —
+ * fences stripped, mindmap layout fixed, reserved label chars removed.
+ * `renderBrieferDiagram` wraps it in one fence exactly once.
+ */
+export function normalizeMermaidCode(rawCode: string): string {
+    return sanitizeMermaidLabels(normalizeMermaidLayout(stripFences(safeString(rawCode))));
+}
+
+function stripMindmapShape(label: string): string {
+    const text = label.trim();
+    // `root((中心))` / `A[文本]` / `B{文本}` / `C(文本)` → the visible text.
+    const shaped = /^(?:[A-Za-z0-9_-]+)?\s*\(\((.*)\)\)$/.exec(text)
+        || /^(?:[A-Za-z0-9_-]+)?\s*\[(.*)\]$/.exec(text)
+        || /^(?:[A-Za-z0-9_-]+)?\s*\{(.*)\}$/.exec(text)
+        || /^(?:[A-Za-z0-9_-]+)?\s*\((.*)\)$/.exec(text);
+    if (shaped && shaped[1].trim()) return shaped[1].trim();
+    const stripped = text.replace(/^[([{]+|[)\]}:]+$/g, '').trim();
+    return stripped || text;
+}
+
+/**
+ * Readable, non-Mermaid outline for when Obsidian cannot render a diagram
+ * (invalid syntax / guard). The raw code stays behind a collapsed
+ * "查看源码" section — it must never be the main view (验收 3).
+ */
+export function mermaidFallbackOutline(rawCode: string): string[] {
+    const code = normalizeMermaidLayout(safeString(rawCode));
+    const rawLines = code.split(/\r?\n/);
+    const header = (rawLines.shift() || '').trim();
+    const type: DiagramType = /^mindmap\b/.test(header)
+        ? 'mindmap'
+        : /^sequenceDiagram\b/.test(header)
+            ? 'sequence'
+            : 'flowchart';
+    const out: string[] = [];
+
+    if (type === 'mindmap') {
+        for (const raw of rawLines) {
+            if (!raw.trim() || /^\s*%%/.test(raw)) continue;
+            const depth = Math.max(0, Math.floor((raw.match(/^\s*/)?.[0].length || 0) / 2));
+            const label = stripMindmapShape(raw.trim());
+            out.push('  '.repeat(depth) + '• ' + label);
+        }
+        return out.slice(0, 30);
+    }
+
+    if (type === 'sequence') {
+        const participants: string[] = [];
+        for (const raw of rawLines) {
+            const line = raw.trim();
+            if (!line || line.indexOf('%%') === 0) continue;
+            let m = /^participant\s+([^\s]+)(?:\s+as\s+(.+))?$/.exec(line);
+            if (m) {
+                participants.push((m[2] || m[1]).trim());
+                continue;
+            }
+            m = /^([^\s:<>-]+)\s*(?:-->>|->>|-->|->|--x|-x)\s*([^\s:]+)\s*:\s*(.+)$/.exec(line);
+            if (m) {
+                out.push(`${m[1]} → ${m[2]}：${m[3].trim()}`);
+                continue;
+            }
+            if (/^(note|loop|alt|else|end|activate|deactivate)\b/i.test(line)) {
+                out.push(line);
+            }
+        }
+        if (participants.length > 0) out.unshift('参与者：' + participants.join('、'));
+        return out.slice(0, 30);
+    }
+
+    for (const raw of rawLines) {
+        const line = raw.trim();
+        if (!line || line.indexOf('%%') === 0) continue;
+        const keyword = /^(classDef|style|linkStyle|click|direction|accTitle|accDescr)\b/.test(line);
+        if (keyword) continue;
+        const subgraph = /^subgraph\s+(.+)$/.exec(line);
+        if (subgraph) { out.push('分组：' + subgraph[1].trim()); continue; }
+        if (line === 'end') continue;
+        const labels = extractNodeTexts('flowchart', line);
+        if (labels.length >= 2) {
+            out.push(labels[0] + ' → ' + labels.slice(1).join(' / '));
+        } else if (labels.length === 1) {
+            out.push(labels[0]);
+        } else {
+            // Degraded-but-readable: strip Mermaid punctuation so even a
+            // half-written line yields words rather than raw syntax.
+            const readable = line
+                .replace(/-->|---|==>|-\.->/g, ' → ')
+                .replace(/[\[\]{}()|]/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim();
+            if (readable) out.push(readable);
+        }
+    }
+    return out.slice(0, 30);
+}
+
 function regexMatches(text: string, re: RegExp): RegExpExecArray[] {
     const out: RegExpExecArray[] = [];
     let m: RegExpExecArray | null;
@@ -166,7 +304,9 @@ export function normalizeDiagram(rawType: unknown, rawCode: unknown): TurnDiagra
         // caught by the view's render check and degraded there.
         code = headerFor(type) + '\n' + code;
     }
-    code = sanitizeMermaidLabels(code);
+    // Normalize layout BEFORE sanitizing: the mindmap one-liner fix depends
+    // on the original shape markers (sanitize only touches label contents).
+    code = sanitizeMermaidLabels(normalizeMermaidLayout(code));
     const nodes = countDiagramNodes(type, code);
     const texts = extractNodeTexts(type, code);
     const tooManyNodes = nodes > LIMITS.diagramMaxNodes;

@@ -71,6 +71,12 @@ export interface LLMPluginSettings {
     uiPrefs: UiPrefs;
     /** Inline Briefer (UI-only per-turn cards) — four user-facing fields. */
     briefer: BrieferSettings;
+    /**
+     * Pre-authorize Obsidian's Mermaid rendering for THIS vault (Briefer
+     * diagrams). Materialized as app.saveLocalStorage('mermaid-vault-trust');
+     * vault-scoped by Obsidian, never global. Default on, visibly switchable.
+     */
+    brieferMermaidTrust: boolean;
 }
 
 export const DEFAULT_SETTINGS: LLMPluginSettings = {
@@ -95,7 +101,8 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
         chatDisplayMode: 'concise',
         chatFontScale: 1
     },
-    briefer: { ...DEFAULT_BRIEFER_SETTINGS }
+    briefer: { ...DEFAULT_BRIEFER_SETTINGS },
+    brieferMermaidTrust: true
 };
 
 /**

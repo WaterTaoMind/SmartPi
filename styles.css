@@ -2802,7 +2802,23 @@ body {
 .briefer-inline-summary {
   color: var(--text-normal);
   line-height: 1.55;
-  white-space: pre-wrap;
+}
+
+/* Native Markdown (MarkdownRenderer) — collapse the block margins Obsidian
+   gives <p>/<ul> so the card shell height stays the same. */
+.briefer-inline-summary > :first-child,
+.briefer-inline-explanation-text > :first-child {
+  margin-top: 0;
+}
+
+.briefer-inline-summary > :last-child,
+.briefer-inline-explanation-text > :last-child {
+  margin-bottom: 0;
+}
+
+.briefer-inline-summary p,
+.briefer-inline-explanation-text p {
+  margin: 0;
 }
 
 .briefer-inline-diagram {
@@ -2821,6 +2837,55 @@ body {
   border-radius: 6px;
   font-size: 12px;
   overflow-x: auto;
+}
+
+/* Readable fallback: outline is the main view; raw code stays collapsed. */
+.briefer-inline-diagram-outline {
+  margin: 4px 0;
+  padding-left: 18px;
+  color: var(--text-normal);
+  line-height: 1.5;
+}
+
+.briefer-inline-diagram-outline li {
+  white-space: pre-wrap;
+}
+
+.briefer-inline-diagram-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.briefer-inline-diagram-retry {
+  font-size: calc(11.5px * var(--llm-font-scale, 1));
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--background-modifier-hover);
+  border: 1px solid var(--background-modifier-border);
+  color: var(--text-normal);
+  cursor: pointer;
+}
+
+.briefer-inline-diagram-retry:hover {
+  border-color: var(--interactive-accent);
+}
+
+.briefer-inline-diagram-source {
+  margin-top: 6px;
+  font-size: calc(11.5px * var(--llm-font-scale, 1));
+  color: var(--text-faint);
+}
+
+.briefer-inline-diagram-source summary {
+  cursor: pointer;
+  user-select: none;
+}
+
+/* A closed <details> must hide the raw code even if a theme forces its
+   children to display:block. Raw code never occupies the main view. */
+.briefer-inline-diagram-source:not([open]) > :not(summary) {
+  display: none;
 }
 
 .briefer-inline-explanation {

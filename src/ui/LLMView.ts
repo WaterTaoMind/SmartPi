@@ -476,6 +476,11 @@ export class LLMView extends ItemView implements BrieferPanelSink {
             disableChips: forceReadOnly,
             forceReadOnly,
         });
+        // Part of the render signature: toggling the setting re-renders the
+        // diagram (guarded → real <svg> or the reverse) on existing cards.
+        for (const model of models) {
+            model.mermaidTrust = this.plugin.settings.brieferMermaidTrust !== false;
+        }
         this.chatHistory.syncBrieferCards(models);
     }
 

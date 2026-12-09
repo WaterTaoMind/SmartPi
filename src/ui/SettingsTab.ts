@@ -1,4 +1,4 @@
-import { App, PluginSettingTab, Setting } from 'obsidian';
+import { App, Notice, PluginSettingTab, Setting } from 'obsidian';
 import { LLMPlugin } from '../core/LLMPlugin';
 import { AgentBackend } from '../core/types';
 
@@ -154,6 +154,19 @@ export class LLMSettingTab extends PluginSettingTab {
                 .onChange(async (value) => {
                     briefer.enabled = value;
                     await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName('Mermaid 图表渲染')
+            .setDesc('仅为本 vault 预置 Obsidian 的 Mermaid trust（写作 mermaid-vault-trust），不修改其他插件或全局设置。关闭后恢复 Obsidian 自带的图表授权提示；新卡即时生效，旧卡可点「重试渲染」。')
+            .addToggle(toggle => toggle
+                .setValue(this.plugin.settings.brieferMermaidTrust !== false)
+                .onChange(async (value) => {
+                    this.plugin.settings.brieferMermaidTrust = value;
+                    await this.plugin.saveSettings();
+                    if (!this.plugin.applyMermaidTrustSetting()) {
+                        new Notice('当前 Obsidian 版本不支持 vault 级 Mermaid trust（需 1.8.7+）；图仍会在需要时显示“查看源码/重试”。');
+                    }
                 }));
 
         new Setting(containerEl)

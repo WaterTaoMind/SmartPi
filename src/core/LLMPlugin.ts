@@ -11,6 +11,7 @@ import { buildTaskRows, formatStatusBar, TaskBoardRows, TaskSnapshot } from '../
 import { TaskBoardModal } from '../ui/TaskBoardModal';
 import { configureLogger } from '../utils/smartLogger';
 import { BrieferBridge } from '../briefer/smartpi/BrieferBridge';
+import { applyMermaidTrust } from '../utils/mermaidTrust';
 
 /** One SmartPi panel = one native right-sidebar tab = one agent process. */
 export interface SmartPiPanel {
@@ -69,6 +70,10 @@ export class LLMPlugin extends Plugin {
 
     async onload() {
         await this.loadSettings();
+        // Vault-scoped Mermaid trust (visible setting, default on). Applied
+        // before any Briefer card can render so the first one never flashes
+        // Obsidian's guard.
+        this.applyMermaidTrustSetting();
 
         this.styleManager = new StyleManager();
         this.sessionStore = new SessionStore(this);
@@ -208,8 +213,18 @@ export class LLMPlugin extends Plugin {
         configureLogger({ debug: false });
     }
 
-    async saveSettings() {
+    /**
+ * Materialize the visible Mermaid setting into Obsidian's vault-scoped
+ * `mermaid-vault-trust` flag. Returns false only when the running Obsidian
+ * predates `App.saveLocalStorage` (1.8.7) — callers must not claim success.
+ */
+applyMermaidTrustSetting(): boolean {
+    return applyMermaidTrust(this.app, this.settings.brieferMermaidTrust !== false);
+}
+
+async saveSettings() {
         await this.saveData(this.settings);
+        this.applyMermaidTrustSetting();
         // Broadcast to every panel's service. Per-instance the service compares
         // against its OWN spawn snapshot (spawnedBackend/spawnedProvider/
         // spawnedModel) — never against a value read out of the just-mutated

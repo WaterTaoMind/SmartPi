@@ -129,11 +129,13 @@ check('saving new model slots changes the engine pools (next turn uses them)', (
     engine.setSettings({ enabled: true, summaryModel: 'new-s', decisionModel: 'new-d', fallbackModel: 'new-fb' });
     assert.deepEqual(engine.getModelPools(), { turn: ['new-s', 'new-fb'], decision: ['new-d', 'new-fb'] });
 });
-check('SettingsTab exposes exactly the four Briefer controls', () => {
+check('SettingsTab exposes the four Briefer model controls + Render2 trust switch', () => {
+    // Render2 (2026-12-09) adds one host-level control ("Mermaid 图表渲染");
+    // the BrieferSettings OBJECT is still exactly four fields (asserted above).
     const source = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'SettingsTab.ts'), 'utf8');
     const section = source.slice(source.indexOf("text: 'Briefer'"));
     const names = [...section.matchAll(/setName\('([^']+)'\)/g)].map((m) => m[1]);
-    assert.deepEqual(names, ['Enable Briefer', 'Summary Model', 'Decision Model', 'Fallback Model']);
+    assert.deepEqual(names, ['Enable Briefer', 'Mermaid 图表渲染', 'Summary Model', 'Decision Model', 'Fallback Model']);
 });
 
 if (failures.length > 0) {

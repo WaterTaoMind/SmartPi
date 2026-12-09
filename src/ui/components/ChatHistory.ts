@@ -2,7 +2,8 @@ import { ChatMessage, ExtensionUIDialogRequest, ExtensionUIDialogResponse } from
 import { UserIcon, ChatbotIcon } from '../../constants/icons';
 import { App, Component, MarkdownRenderer, Notice } from 'obsidian';
 import { mimeToExtension, splitDataUrl } from '../../core/imageInput';
-import type { BrieferCardRenderModel, TurnDiagram } from '../../briefer/core';
+import { mermaidFallbackOutline, normalizeMermaidCode } from '../../briefer/core';
+import type { BrieferCardRenderModel } from '../../briefer/core';
 
 /**
  * No host-side "type your own answer" sentinel on select cards: the RPC dialog
@@ -1443,6 +1444,7 @@ export class ChatHistory {
             p: model.pendingDecision,
             v: model.provisional,
             f: model.fallback,
+            mt: model.mermaidTrust === true,
         });
     }
 
@@ -1477,10 +1479,16 @@ export class ChatHistory {
         if (!model.expanded) return;
 
         const body = el.createDiv({ cls: 'briefer-inline-body' });
-        body.createDiv({ cls: 'briefer-inline-summary', text: model.summary });
+        const summaryEl = body.createDiv({ cls: 'briefer-inline-summary' });
+        this.renderCardMarkdown(summaryEl, model.summary, model.messageId, token);
         if (model.diagram) {
             const diagramEl = body.createDiv({ cls: 'briefer-inline-diagram' });
-            void this.renderBrieferDiagram(diagramEl, model.diagram, model.messageId, token);
+            void this.renderBrieferDiagram(
+                diagramEl,
+                normalizeMermaidCode(model.diagram.code),
+                model.messageId,
+                token,
+            );
         }
         if (model.explanation) {
             const explain = body.createDiv({ cls: 'briefer-inline-explanation' });
@@ -1492,7 +1500,10 @@ export class ChatHistory {
             for (const [label, text] of segments) {
                 const row = explain.createDiv({ cls: 'briefer-inline-explanation-row' });
                 row.createSpan({ cls: 'briefer-inline-explanation-label', text: label });
-                row.createSpan({ cls: 'briefer-inline-explanation-text', text });
+                // Native Markdown (bold / links / inline code) — no bespoke
+                // parser. The row shell and chips stay untouched (验收 4).
+                const textEl = row.createDiv({ cls: 'briefer-inline-explanation-text' });
+                this.renderCardMarkdown(textEl, text, model.messageId, token);
             }
         }
         if (model.pendingDecision || model.provisional) {
@@ -1536,45 +1547,113 @@ export class ChatHistory {
     }
 
     /**
-     * Obsidian renders mermaid asynchronously. Wait for an <svg>; when none
-     * appears (invalid syntax) degrade to the raw code — never a blank card.
+     * Obsidian renders Mermaid asynchronously through its own post-processor
+     * (MarkdownRenderer). Success is a real <svg> in the card — never "no
+     * error class". On failure retry the normalized code ONCE, then show a
+     * readable outline + collapsed source instead of bare code (验收 2/3).
      */
     private async renderBrieferDiagram(
         el: HTMLElement,
-        diagram: TurnDiagram,
+        code: string,
         messageId: string,
         token: number,
     ): Promise<void> {
         el.empty();
-        if (diagram.degraded) {
-            this.renderBrieferDiagramFallback(el, diagram.code);
-            return;
+        let status = await this.tryRenderMermaid(el, code, messageId, token);
+        if (this.brieferRenderTokens.get(messageId) !== token) return;
+        if (status === 'failed') {
+            // Single retry: the post-processor can be momentarily busy right
+            // after a trust flip / theme change. Guarded is not retried.
+            el.empty();
+            status = await this.tryRenderMermaid(el, code, messageId, token);
+            if (this.brieferRenderTokens.get(messageId) !== token) return;
         }
+        if (status === 'ok') return;
+        this.renderBrieferDiagramFallback(el, code, messageId, token, status);
+    }
+
+    private async tryRenderMermaid(
+        el: HTMLElement,
+        code: string,
+        messageId: string,
+        token: number,
+    ): Promise<'ok' | 'guarded' | 'failed'> {
         try {
             await MarkdownRenderer.render(
                 this.host.app,
-                '```mermaid\n' + diagram.code + '\n```',
+                '```mermaid\n' + code + '\n```',
                 el,
                 '',
                 this.host,
             );
-        } catch {
-            this.renderBrieferDiagramFallback(el, diagram.code);
-            return;
+        } catch (error) {
+            console.error('SmartPi mermaid render failed:', error);
+            return 'failed';
         }
         for (let attempt = 0; attempt < 40; attempt++) {
-            if (this.brieferRenderTokens.get(messageId) !== token) return;
-            if (el.querySelector('svg')) return;
+            if (this.brieferRenderTokens.get(messageId) !== token) return 'failed';
+            // Success = the DIAGRAM's own svg (`.mermaid` wrapper in Obsidian
+            // 1.14.5). Never a bare `svg`: the parse-error <pre> carries a
+            // copy-button icon svg, which would fake a successful render.
+            if (el.querySelector('.mermaid svg, .mermaid-wrapper svg')) return 'ok';
+            // Obsidian's own trust guard — do not pretend we rendered.
+            if (el.querySelector('.mermaid-wrapper.is-guarded')) return 'guarded';
+            const error = el.querySelector('pre.language-mermaid');
+            if (error && /Error parsing Mermaid diagram/i.test(error.textContent || '')) return 'failed';
             await new Promise((resolve) => window.setTimeout(resolve, 100));
         }
-        if (this.brieferRenderTokens.get(messageId) !== token) return;
-        this.renderBrieferDiagramFallback(el, diagram.code);
+        if (el.querySelector('.mermaid svg, .mermaid-wrapper svg')) return 'ok';
+        return el.querySelector('.mermaid-wrapper.is-guarded') ? 'guarded' : 'failed';
     }
 
-    private renderBrieferDiagramFallback(el: HTMLElement, code: string): void {
+    private renderBrieferDiagramFallback(
+        el: HTMLElement,
+        code: string,
+        messageId: string,
+        token: number,
+        reason: 'guarded' | 'failed',
+    ): void {
         el.empty();
-        el.createDiv({ cls: 'briefer-inline-diagram-fallback-label', text: '图渲染失败，原始代码：' });
-        el.createEl('pre', { cls: 'briefer-inline-diagram-code', text: code });
+        el.createDiv({
+            cls: 'briefer-inline-diagram-fallback-label',
+            text: reason === 'guarded'
+                ? 'Mermaid 渲染未授权：请在 设置 → SmartPi → Briefer 打开「Mermaid 图表渲染」。'
+                : '图表暂时无法渲染，下面是可读结构：',
+        });
+        const outline = mermaidFallbackOutline(code);
+        if (outline.length > 0) {
+            const list = el.createEl('ul', { cls: 'briefer-inline-diagram-outline' });
+            for (const line of outline) list.createEl('li', { text: line });
+        }
+        const actions = el.createDiv({ cls: 'briefer-inline-diagram-actions' });
+        const retry = actions.createEl('button', {
+            cls: 'briefer-inline-diagram-retry',
+            text: '重试渲染',
+        });
+        retry.addEventListener('click', (event) => {
+            event.stopPropagation();
+            const next = (this.brieferRenderTokens.get(messageId) || 0) + 1;
+            this.brieferRenderTokens.set(messageId, next);
+            void this.renderBrieferDiagram(el, code, messageId, next);
+        });
+        // Raw code lives behind a collapsed disclosure — never the main view.
+        const details = el.createEl('details', { cls: 'briefer-inline-diagram-source' });
+        details.createEl('summary', { text: '查看源码' });
+        details.createEl('pre', { cls: 'briefer-inline-diagram-code', text: code });
+    }
+
+    /** Summary/explanation via Obsidian's renderer; stale writes are dropped. */
+    private renderCardMarkdown(
+        el: HTMLElement,
+        text: string,
+        messageId: string,
+        token: number,
+    ): void {
+        el.addClass('markdown-rendered');
+        if (!text) return;
+        void this.renderMarkdownInto(el, text).then(() => {
+            if (this.brieferRenderTokens.get(messageId) !== token) el.empty();
+        });
     }
 
     clear() {
