@@ -2542,3 +2542,381 @@ body {
   color: var(--text-muted);
   font-size: var(--font-ui-small);
 }
+
+/* ------------------------------------------------------------------ */
+/* Briefer (src/briefer): separate right-sidebar brief per chat turn   */
+/* ------------------------------------------------------------------ */
+.smartpi-briefer-view {
+  --briefer-font-scale: var(--llm-font-scale, 1);
+  padding: 0;
+  overflow: hidden;
+}
+
+.smartpi-briefer-view .briefer-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.smartpi-briefer-view .briefer-header {
+  display: flex;
+  align-items: baseline;
+  gap: var(--size-4-2, 8px);
+  padding: var(--size-4-3, 12px) var(--size-4-3, 12px) var(--size-4-2, 8px);
+  border-bottom: 1px solid var(--background-modifier-border);
+  flex-wrap: wrap;
+}
+
+.smartpi-briefer-view .briefer-title {
+  font-weight: var(--font-semibold, 600);
+  font-size: calc(15px * var(--briefer-font-scale));
+}
+
+.smartpi-briefer-view .briefer-conversation {
+  color: var(--text-faint);
+  font-size: calc(11px * var(--briefer-font-scale));
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 45%;
+}
+
+.smartpi-briefer-view .briefer-actions {
+  margin-left: auto;
+}
+
+.smartpi-briefer-view .briefer-refresh,
+.smartpi-briefer-view .briefer-stale-refresh {
+  font-size: calc(12px * var(--briefer-font-scale));
+  padding: 2px 8px;
+  border-radius: var(--radius-s, 4px);
+  background: var(--background-modifier-hover);
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.smartpi-briefer-view .briefer-refresh:hover,
+.smartpi-briefer-view .briefer-stale-refresh:hover {
+  color: var(--text-normal);
+}
+
+.smartpi-briefer-view .briefer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--size-4-3, 12px);
+}
+
+.smartpi-briefer-view .briefer-empty,
+.smartpi-briefer-view .briefer-pending {
+  color: var(--text-muted);
+  font-size: calc(13px * var(--briefer-font-scale));
+  padding: var(--size-4-4, 16px) 0;
+  text-align: center;
+}
+
+.smartpi-briefer-view .briefer-stale-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--size-4-2, 8px);
+  margin-bottom: var(--size-4-3, 12px);
+  padding: var(--size-4-1, 4px) var(--size-4-2, 8px);
+  border-radius: var(--radius-s, 4px);
+  background: var(--background-modifier-error-hover, var(--background-modifier-hover));
+  color: var(--text-muted);
+  font-size: calc(12px * var(--briefer-font-scale));
+}
+
+.smartpi-briefer-view .briefer-section {
+  margin-bottom: var(--size-4-4, 16px);
+}
+
+.smartpi-briefer-view .briefer-section-label {
+  font-size: calc(11px * var(--briefer-font-scale));
+  font-weight: var(--font-semibold, 600);
+  letter-spacing: 0.04em;
+  color: var(--text-faint);
+  text-transform: uppercase;
+  margin-bottom: var(--size-4-1, 4px);
+}
+
+.smartpi-briefer-view .briefer-summary-text {
+  font-size: calc(14px * var(--briefer-font-scale));
+  line-height: 1.6;
+  color: var(--text-normal);
+}
+
+.smartpi-briefer-view .briefer-mermaid {
+  overflow-x: auto;
+  padding: var(--size-4-2, 8px);
+  border-radius: var(--radius-s, 4px);
+  background: var(--background-secondary);
+}
+
+.smartpi-briefer-view .briefer-mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+.smartpi-briefer-view .briefer-diagram-fallback-label {
+  font-size: calc(12px * var(--briefer-font-scale));
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.smartpi-briefer-view .briefer-diagram-code {
+  margin: 0;
+  padding: var(--size-4-2, 8px);
+  border-radius: var(--radius-s, 4px);
+  background: var(--background-secondary);
+  font-size: calc(11.5px * var(--briefer-font-scale));
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.smartpi-briefer-view .briefer-explanation-row {
+  display: flex;
+  gap: var(--size-4-2, 8px);
+  padding: 3px 0;
+  font-size: calc(13px * var(--briefer-font-scale));
+  line-height: 1.55;
+}
+
+.smartpi-briefer-view .briefer-explanation-label {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+}
+
+.smartpi-briefer-view .briefer-explanation-text {
+  color: var(--text-normal);
+}
+
+.smartpi-briefer-view .briefer-chip {
+  display: flex;
+  align-items: center;
+  gap: var(--size-4-2, 8px);
+  width: 100%;
+  text-align: left;
+  margin: 0 0 var(--size-4-1, 4px);
+  padding: var(--size-4-2, 8px) var(--size-4-3, 12px);
+  border-radius: var(--radius-m, 8px);
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-secondary);
+  color: var(--text-normal);
+  font-size: calc(13px * var(--briefer-font-scale));
+  line-height: 1.45;
+  cursor: pointer;
+  white-space: normal;
+  height: auto;
+}
+
+.smartpi-briefer-view .briefer-chip:hover {
+  border-color: var(--interactive-accent);
+  background: var(--background-modifier-hover);
+}
+
+.smartpi-briefer-view .briefer-chip-primary {
+  border-color: var(--interactive-accent);
+}
+
+.smartpi-briefer-view .briefer-chip.is-disabled,
+.smartpi-briefer-view .briefer-chip.is-disabled:hover {
+  opacity: 0.55;
+  cursor: default;
+  border-color: var(--background-modifier-border);
+  background: var(--background-secondary);
+}
+
+.smartpi-briefer-view .briefer-chip-badge {
+  flex: 0 0 auto;
+  font-size: calc(10px * var(--briefer-font-scale));
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.smartpi-briefer-view .briefer-chip-text {
+  flex: 1;
+}
+
+.smartpi-briefer-view .briefer-fallback-note {
+  margin-top: var(--size-4-2, 8px);
+  color: var(--text-faint);
+  font-size: calc(11.5px * var(--briefer-font-scale));
+}
+
+/* --------------------------------------------------------------------------
+   Inline Briefer (2026-12-07) — one UI-only card per turn, anchored right
+   after the assistant message. Collapsed = one header line; only the newest
+   card offers clickable chips.
+   -------------------------------------------------------------------------- */
+.briefer-inline-card {
+  margin: 2px 0 14px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--background-modifier-border);
+  border-left: 3px solid var(--interactive-accent);
+  border-radius: 8px;
+  background: var(--background-secondary);
+  font-size: calc(13px * var(--llm-font-scale, 1));
+}
+
+.briefer-inline-card.is-readonly {
+  border-left-color: var(--background-modifier-border);
+  opacity: 0.92;
+}
+
+.briefer-inline-header {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.briefer-inline-title {
+  flex: 1;
+  font-weight: 600;
+  color: var(--text-normal);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.briefer-inline-toggle {
+  flex: 0 0 auto;
+  color: var(--text-muted);
+  font-size: calc(11.5px * var(--llm-font-scale, 1));
+}
+
+.briefer-inline-body {
+  margin-top: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.briefer-inline-summary {
+  color: var(--text-normal);
+  line-height: 1.55;
+  white-space: pre-wrap;
+}
+
+.briefer-inline-diagram {
+  overflow-x: auto;
+}
+
+.briefer-inline-diagram-fallback-label {
+  color: var(--text-faint);
+  font-size: calc(11.5px * var(--llm-font-scale, 1));
+}
+
+.briefer-inline-diagram-code {
+  margin: 4px 0 0 0;
+  padding: 8px;
+  background: var(--background-primary);
+  border-radius: 6px;
+  font-size: 12px;
+  overflow-x: auto;
+}
+
+.briefer-inline-explanation {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--background-primary);
+}
+
+.briefer-inline-explanation-row {
+  display: flex;
+  gap: 8px;
+  line-height: 1.45;
+}
+
+.briefer-inline-explanation-label {
+  flex: 0 0 58px;
+  color: var(--text-muted);
+  font-size: calc(11.5px * var(--llm-font-scale, 1));
+}
+
+.briefer-inline-explanation-text {
+  flex: 1;
+  color: var(--text-normal);
+}
+
+.briefer-inline-pending {
+  color: var(--text-faint);
+  font-size: calc(11.5px * var(--llm-font-scale, 1));
+}
+
+.briefer-inline-chips-label {
+  color: var(--text-muted);
+  font-size: calc(11.5px * var(--llm-font-scale, 1));
+  margin-bottom: 5px;
+}
+
+.briefer-inline-chips-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.briefer-inline-card .briefer-chip {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--background-modifier-border);
+  background: var(--background-primary);
+  color: var(--text-normal);
+  cursor: pointer;
+}
+
+.briefer-inline-card .briefer-chip:hover:not(.is-disabled):not(:disabled) {
+  border-color: var(--interactive-accent);
+}
+
+.briefer-inline-card .briefer-chip-primary {
+  border-color: var(--interactive-accent);
+}
+
+.briefer-inline-card .briefer-chip.is-disabled,
+.briefer-inline-card .briefer-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
+  background: var(--background-secondary);
+}
+
+.briefer-inline-card .briefer-chip-badge {
+  flex: 0 0 auto;
+  font-size: calc(10px * var(--llm-font-scale, 1));
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+/* Suggestions are a SOFT ≤100 chars in the prompt. The UI shows at most two
+   lines; clicking still fills the complete stored text. */
+.briefer-inline-card .briefer-chip-text {
+  flex: 1;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  word-break: break-word;
+  text-align: left;
+}
+
+.briefer-inline-fallback {
+  color: var(--text-faint);
+  font-size: calc(11.5px * var(--llm-font-scale, 1));
+}

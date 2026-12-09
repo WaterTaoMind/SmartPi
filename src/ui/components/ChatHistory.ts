@@ -2,6 +2,7 @@ import { ChatMessage, ExtensionUIDialogRequest, ExtensionUIDialogResponse } from
 import { UserIcon, ChatbotIcon } from '../../constants/icons';
 import { App, Component, MarkdownRenderer, Notice } from 'obsidian';
 import { mimeToExtension, splitDataUrl } from '../../core/imageInput';
+import type { BrieferCardRenderModel, TurnDiagram } from '../../briefer/core';
 
 /**
  * No host-side "type your own answer" sentinel on select cards: the RPC dialog
@@ -26,6 +27,13 @@ export class ChatHistory {
     private pendingScroll = false;
     /** Extension widgets by key (ctx.ui.setWidget) - one card per key. */
     private extWidgets = new Map<string, HTMLElement>();
+    /** Inline Briefer cards keyed by the assistant message id they follow. */
+    private brieferCards = new Map<string, HTMLElement>();
+    private brieferRenderTokens = new Map<string, number>();
+    /** Called on a chip click (LLMView filters stale/read-only + fills). */
+    public onBrieferChipClick: ((model: BrieferCardRenderModel, index: number) => void) | null = null;
+    /** Called when the user expands/collapses a card (LLMView re-renders). */
+    public onBrieferToggle: ((messageId: string) => void) | null = null;
     /** Session output bar expansion (view state; never persisted). */
     private sessionArtifactsExpanded = false;
     /** Smart follow-scrolling (ChatGPT/Claude convention): auto-follow only
@@ -628,7 +636,7 @@ export class ChatHistory {
      * Create a progress message for real-time updates.
      * Each run mode gets a labeled card: Agent / Council / Assistant (chat thinking).
      */
-    addProgressMessage(initialContent: string, mode: 'agent' | 'council' | 'chat' = 'agent'): HTMLElement {
+    addProgressMessage(initialContent: string, mode: 'agent' | 'council' | 'chat' = 'agent', messageId?: string): HTMLElement {
         const classes = mode === 'council'
             ? 'llm-chat-message llm-chat-assistant-message llm-progress-message llm-council-progress'
             : 'llm-chat-message llm-chat-assistant-message llm-progress-message';
@@ -636,6 +644,7 @@ export class ChatHistory {
         const messageEl = this.container.createDiv({
             cls: classes
         });
+        if (messageId) messageEl.dataset.messageId = messageId;
 
         const icon = ChatbotIcon;
         const modeLabel = mode === 'council' ? 'Council' : 'Agent';
@@ -791,11 +800,14 @@ export class ChatHistory {
      * turn is recorded silently (addMessageSilent) by the caller when
      * transcript export should include it.
      */
-    public addReplayedAssistantTurn(text: string, tools: string[], timestamp: Date): HTMLElement {
+    public addReplayedAssistantTurn(text: string, tools: string[], timestamp: Date, messageId?: string): HTMLElement {
         this.hideEmptyState();
         const messageEl = this.container.createDiv({
             cls: 'llm-chat-message llm-chat-assistant-message'
         });
+        // Durable session message id — the anchor Briefer cards use after a
+        // reload/switch (probe-inline-anchor.md).
+        if (messageId) messageEl.dataset.messageId = messageId;
         messageEl.innerHTML = `
             <div class="llm-chat-content">
                 <div class="llm-chat-icon">${ChatbotIcon}</div>
@@ -1361,12 +1373,218 @@ export class ChatHistory {
         this.scrollToBottom();
     }
 
+    // ------------------------------------------------------------------
+    // Inline Briefer cards (UI-only; anchored after the assistant message)
+    // ------------------------------------------------------------------
+
+    /**
+     * Reconcile the chat with the Briefer card models. Cards are keyed by
+     * the durable assistant message id and inserted AFTER that element, not
+     * appended to the chat bottom (probe-inline-anchor.md). A missing anchor
+     * is never a lost card: it degrades to the bottom with a console warning.
+     */
+    public syncBrieferCards(models: BrieferCardRenderModel[]): void {
+        const seen = new Set<string>();
+        for (const model of models) {
+            seen.add(model.messageId);
+            const signature = this.brieferSignature(model);
+            const existing = this.brieferCards.get(model.messageId);
+            if (existing) {
+                if (existing.dataset.renderSig !== signature) {
+                    existing.dataset.renderSig = signature;
+                    this.renderBrieferCard(existing, model);
+                }
+                continue;
+            }
+            const el = this.container.createDiv({ cls: 'briefer-inline-card' });
+            el.dataset.messageId = model.messageId;
+            el.dataset.renderSig = signature;
+            this.brieferCards.set(model.messageId, el);
+            this.insertBrieferCard(el, model.messageId);
+            this.renderBrieferCard(el, model);
+        }
+        // Cards that fell out of the 50-card window leave the DOM (state
+        // keeps every turn; this is a render window, not data loss).
+        for (const [messageId, el] of Array.from(this.brieferCards.entries())) {
+            if (seen.has(messageId)) continue;
+            el.remove();
+            this.brieferCards.delete(messageId);
+            this.brieferRenderTokens.delete(messageId);
+        }
+    }
+
+    private insertBrieferCard(el: HTMLElement, messageId: string): void {
+        const anchor = this.container.querySelector(
+            `[data-message-id="${messageId}"]`
+        ) as HTMLElement | null;
+        const assistant = anchor
+            ? (anchor.hasClass('llm-chat-assistant-message')
+                ? anchor
+                : anchor.querySelector('.llm-chat-assistant-message') as HTMLElement | null)
+            : null;
+        const target = assistant || anchor;
+        if (target) {
+            target.insertAdjacentElement('afterend', el);
+            return;
+        }
+        console.warn('[SmartPi briefer] inline anchor not found for message', messageId, '— appending card at chat bottom');
+        this.container.appendChild(el);
+    }
+
+    private brieferSignature(model: BrieferCardRenderModel): string {
+        return JSON.stringify({
+            t: model.title,
+            s: model.summary,
+            d: model.diagram ? model.diagram.code + '|' + model.diagram.degraded : '',
+            e: model.explanation,
+            c: model.suggestions.map((c) => c.text + (c.disabled ? '!' : '')),
+            x: model.expanded,
+            r: model.readOnly,
+            p: model.pendingDecision,
+            v: model.provisional,
+            f: model.fallback,
+        });
+    }
+
+    private renderBrieferCard(el: HTMLElement, model: BrieferCardRenderModel): void {
+        const token = (this.brieferRenderTokens.get(model.messageId) || 0) + 1;
+        this.brieferRenderTokens.set(model.messageId, token);
+        el.empty();
+        el.dataset.messageId = model.messageId;
+        el.dataset.turnIndex = String(model.turnIndex);
+        el.dataset.state = model.expanded ? 'expanded' : 'collapsed';
+        el.dataset.latest = model.isLatest ? 'true' : 'false';
+        el.dataset.readonly = model.readOnly ? 'true' : 'false';
+        el.toggleClass('is-expanded', model.expanded);
+        el.toggleClass('is-collapsed', !model.expanded);
+        el.toggleClass('is-latest', model.isLatest);
+        el.toggleClass('is-readonly', model.readOnly);
+
+        const header = el.createDiv({ cls: 'briefer-inline-header' });
+        header.setAttribute('role', 'button');
+        header.setAttribute('tabindex', '0');
+        header.createSpan({ cls: 'briefer-inline-title', text: model.title });
+        header.createSpan({ cls: 'briefer-inline-toggle', text: model.expanded ? '收起' : '展开' });
+        const toggle = () => this.onBrieferToggle?.(model.messageId);
+        header.addEventListener('click', toggle);
+        header.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                toggle();
+            }
+        });
+
+        if (!model.expanded) return;
+
+        const body = el.createDiv({ cls: 'briefer-inline-body' });
+        body.createDiv({ cls: 'briefer-inline-summary', text: model.summary });
+        if (model.diagram) {
+            const diagramEl = body.createDiv({ cls: 'briefer-inline-diagram' });
+            void this.renderBrieferDiagram(diagramEl, model.diagram, model.messageId, token);
+        }
+        if (model.explanation) {
+            const explain = body.createDiv({ cls: 'briefer-inline-explanation' });
+            const segments: Array<[string, string]> = [
+                ['当前位置', model.explanation.position],
+                ['关键权衡', model.explanation.tradeoff],
+                ['排序逻辑', model.explanation.ranking],
+            ];
+            for (const [label, text] of segments) {
+                const row = explain.createDiv({ cls: 'briefer-inline-explanation-row' });
+                row.createSpan({ cls: 'briefer-inline-explanation-label', text: label });
+                row.createSpan({ cls: 'briefer-inline-explanation-text', text });
+            }
+        }
+        if (model.pendingDecision || model.provisional) {
+            body.createDiv({
+                cls: 'briefer-inline-pending',
+                text: model.provisional ? 'Briefer 生成中：正在提炼交付摘要与决策建议…' : 'Briefer 生成中：正在生成决策建议…',
+            });
+        }
+        if (model.suggestions.length > 0) {
+            const chips = body.createDiv({ cls: 'briefer-inline-chips' });
+            chips.createDiv({ cls: 'briefer-inline-chips-label', text: '下一句对 agent 说' });
+            const row = chips.createDiv({ cls: 'briefer-inline-chips-row' });
+            for (const chip of model.suggestions) {
+                const button = row.createEl('button', {
+                    cls: 'briefer-chip'
+                        + (chip.primary ? ' briefer-chip-primary' : '')
+                        + (chip.disabled ? ' is-disabled' : ''),
+                    attr: {
+                        'data-index': String(chip.index),
+                        'data-chip-id': chip.id,
+                        'aria-disabled': chip.disabled ? 'true' : 'false',
+                    },
+                });
+                button.disabled = chip.disabled;
+                if (chip.primary) button.createSpan({ cls: 'briefer-chip-badge', text: '推荐' });
+                // Display is clamped to 2 lines by CSS; the tooltip carries
+                // the full text and the click fills `fullText`, never this.
+                button.setAttribute('title', chip.fullText);
+                button.createSpan({ cls: 'briefer-chip-text', text: chip.displayText });
+                button.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    if (chip.disabled) return;
+                    this.onBrieferChipClick?.(model, chip.index);
+                });
+            }
+        }
+        if (model.fallback) {
+            body.createDiv({ cls: 'briefer-inline-fallback', text: '本轮模型输出不可用，已显示降级简报。' });
+        }
+        if (this.followScroll) this.scrollToBottom();
+    }
+
+    /**
+     * Obsidian renders mermaid asynchronously. Wait for an <svg>; when none
+     * appears (invalid syntax) degrade to the raw code — never a blank card.
+     */
+    private async renderBrieferDiagram(
+        el: HTMLElement,
+        diagram: TurnDiagram,
+        messageId: string,
+        token: number,
+    ): Promise<void> {
+        el.empty();
+        if (diagram.degraded) {
+            this.renderBrieferDiagramFallback(el, diagram.code);
+            return;
+        }
+        try {
+            await MarkdownRenderer.render(
+                this.host.app,
+                '```mermaid\n' + diagram.code + '\n```',
+                el,
+                '',
+                this.host,
+            );
+        } catch {
+            this.renderBrieferDiagramFallback(el, diagram.code);
+            return;
+        }
+        for (let attempt = 0; attempt < 40; attempt++) {
+            if (this.brieferRenderTokens.get(messageId) !== token) return;
+            if (el.querySelector('svg')) return;
+            await new Promise((resolve) => window.setTimeout(resolve, 100));
+        }
+        if (this.brieferRenderTokens.get(messageId) !== token) return;
+        this.renderBrieferDiagramFallback(el, diagram.code);
+    }
+
+    private renderBrieferDiagramFallback(el: HTMLElement, code: string): void {
+        el.empty();
+        el.createDiv({ cls: 'briefer-inline-diagram-fallback-label', text: '图渲染失败，原始代码：' });
+        el.createEl('pre', { cls: 'briefer-inline-diagram-code', text: code });
+    }
+
     clear() {
         for (const timer of this.progressiveTimers.values()) window.clearTimeout(timer);
         this.progressiveTimers.clear();
         this.lastProgressiveRender.clear();
         this.messages = [];
         this.extWidgets.clear();
+        this.brieferCards.clear();
+        this.brieferRenderTokens.clear();
         this.container.empty();
         // The jump button lives on the wrapper (outside the scroller), so it
         // survives container.empty() - detach explicitly.

@@ -1,5 +1,8 @@
 // SmartPi is a Pi-only plugin: types are scoped to the Pi coding agent.
 
+import { DEFAULT_BRIEFER_SETTINGS } from '../briefer/core/settings';
+import type { BrieferSettings } from '../briefer/core/types';
+
 export type AgentBackend = 'pi' | 'prime';
 
 export interface PiModeConfig {
@@ -66,6 +69,8 @@ export interface LLMPluginSettings {
     piModeConfig: PiModeConfig;
     conversations: ConversationsData;
     uiPrefs: UiPrefs;
+    /** Inline Briefer (UI-only per-turn cards) — four user-facing fields. */
+    briefer: BrieferSettings;
 }
 
 export const DEFAULT_SETTINGS: LLMPluginSettings = {
@@ -89,7 +94,8 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
     uiPrefs: {
         chatDisplayMode: 'concise',
         chatFontScale: 1
-    }
+    },
+    briefer: { ...DEFAULT_BRIEFER_SETTINGS }
 };
 
 /**

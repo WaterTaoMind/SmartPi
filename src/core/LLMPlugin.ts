@@ -9,6 +9,7 @@ import { SessionIndex } from '../sessions/SessionIndex';
 import { buildTaskRows, formatStatusBar, TaskBoardRows, TaskSnapshot } from '../ui/taskBoard';
 import { TaskBoardModal } from '../ui/TaskBoardModal';
 import { configureLogger } from '../utils/smartLogger';
+import { BrieferBridge } from '../briefer/smartpi/BrieferBridge';
 
 /** One SmartPi panel = one native right-sidebar tab = one agent process. */
 export interface SmartPiPanel {
@@ -53,6 +54,8 @@ export interface ClosedPanelSnapshot extends TaskSnapshot {
 export class LLMPlugin extends Plugin {
     settings: LLMPluginSettings;
     sessionStore: SessionStore;
+    /** Per-turn brief generation + persistence (see src/briefer/). */
+    brieferBridge: BrieferBridge;
     private styleManager: StyleManager;
 
     private panels = new Map<string, SmartPiPanel>();
@@ -68,6 +71,9 @@ export class LLMPlugin extends Plugin {
 
         this.styleManager = new StyleManager();
         this.sessionStore = new SessionStore(this);
+        // Briefer is INLINE (one card per turn, anchored in the chat). The
+        // bridge owns generation + UI-only persistence; panels paint it.
+        this.brieferBridge = new BrieferBridge(this.app, this.settings.briefer);
 
         this.addSettingTab(new LLMSettingTab(this.app, this));
         this.registerView('llm-view', (leaf) => new LLMView(leaf, this));
@@ -158,6 +164,7 @@ export class LLMPlugin extends Plugin {
         this.panels.forEach((p) => p.service.shutdown());
         this.panels.clear();
         this.closedSnapshots.clear();
+        this.brieferBridge?.dispose();
         // Explicit guard (not `?.remove()`): the item must be gone from the
         // status bar the moment the plugin unloads.
         if (this.statusBarItemEl) {
@@ -185,6 +192,11 @@ export class LLMPlugin extends Plugin {
             DEFAULT_SETTINGS.uiPrefs,
             loaded?.uiPrefs
         );
+        this.settings.briefer = Object.assign(
+            {},
+            DEFAULT_SETTINGS.briefer,
+            loaded?.briefer
+        );
         configureLogger({ debug: false });
     }
 
@@ -198,11 +210,15 @@ export class LLMPlugin extends Plugin {
         // idle (PiAgentService.updateSettings), so a persist from panel B can
         // never kill panel A's in-flight run.
         this.panels.forEach((p) => p.service.updateSettings(this.settings));
-        // Live-apply UI prefs (font scale) to any open chat view - no reload.
+        // Briefer model slots take effect on the next turn (no respawn).
+        this.brieferBridge?.configure(this.settings.briefer);
+        // Live-apply UI prefs (font scale / Briefer read-only on disable) to
+        // any open chat view - no reload.
         this.app.workspace.getLeavesOfType('llm-view').forEach((leaf) => {
             const view = leaf.view;
             if (view instanceof LLMView) {
                 view.applyChatFontScale();
+                view.refreshBrieferCards();
             }
         });
     }

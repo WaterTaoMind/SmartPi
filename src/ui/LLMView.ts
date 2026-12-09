@@ -20,6 +20,18 @@ import {
 } from '../core/imageInput';
 import { DECISION_ESCALATE_MS, decideNotify, NotifyContext, NotifyKind, shouldEscalateDecision } from './notificationPolicy';
 import { TaskSnapshot } from './taskBoard';
+import { TurnCapture } from '../briefer/smartpi/capture';
+import type { BrieferPanelSink } from '../briefer/smartpi/BrieferBridge';
+import {
+    applyChipClick,
+    BrieferCardRenderModel,
+    BrieferConversationState,
+    buildVisibleCardModels,
+    computeBriefReadyState,
+    findCard,
+    LIMITS,
+} from '../briefer/core';
+import { CompletionGate } from '../briefer/smartpi/notifyGate';
 import * as fs from 'fs';
 
 /**
@@ -48,7 +60,7 @@ const DECISION_WATCH_INTERVAL_MS = 30_000;
  * agent via switch_session RPC and replays the conversation's recent turns
  * read-only from disk.
  */
-export class LLMView extends ItemView {
+export class LLMView extends ItemView implements BrieferPanelSink {
     private plugin: LLMPlugin;
     private llmService: LLMService;
     /** Panel id from the plugin registry ('p1', 'p2', ...) — 日志/状态行归因. */
@@ -91,6 +103,39 @@ export class LLMView extends ItemView {
     private connectingPoll?: number;
     /** Guards startNewSession against re-entry (＋ is no longer modal-gated). */
     private newSessionInFlight = false;
+    /**
+     * Briefer capture for the in-flight run (null when idle). This is the
+     * per-turn delta source — never a transcript read (see capture.ts).
+     */
+    private briefCapture: TurnCapture | null = null;
+    /** Durability id of the run that owns the capture (session JSONL id). */
+    private briefDurableMessageId: string | null = null;
+    /** Latest Briefer state shown by this panel (UI-only, never in session). */
+    private brieferState: BrieferConversationState | null = null;
+    /**
+     * Which card is open. `undefined` = default (newest); `null` = the user
+     * collapsed everything; a string = that specific card.
+     */
+    private brieferExpandedMessageId: string | null | undefined = undefined;
+    /** True from run start until this run's card lands: all chips read-only. */
+    private brieferRunActive = false;
+    private brieferKnownMessageIds = new Set<string>();
+    /**
+     * Completion notification deferred until the Briefer is ready
+     * (2026-12-07 fix 2). `messageId` stays null until the durable assistant
+     * id is resolved in the run's `finally`; the safety timer guarantees a
+     * notification even if no Briefer state ever arrives.
+     */
+    private pendingCompletion: {
+        messageId: string | null;
+        /** Conversation the run belonged to (the panel may switch away). */
+        conversationId: string | null;
+        settleAt: number;
+        title: string;
+        body: string;
+    } | null = null;
+    private completionGate = new CompletionGate();
+    private completionSafetyTimer: number | null = null;
 
     // ------------------------------------------------------------------
     // Run bookkeeping for the task board (status bar + Modal, 2026-11-03).
@@ -212,6 +257,8 @@ export class LLMView extends ItemView {
     }
 
     async onClose() {
+        // Inline Briefer: stop receiving updates for this panel.
+        this.plugin.brieferBridge.unregisterPanel(this);
         // Drop the panel's document-level Escape listener when the view goes away.
         this.conversationPanel?.hide();
         this.inputArea?.destroy(); // body-level slash popup
@@ -331,6 +378,152 @@ export class LLMView extends ItemView {
     }
 
     /**
+     * Fill the composer from outside this view (Briefer chips, probe command).
+     *
+     * Fill only — never submit, never steer, never start a run: the human
+     * edits and presses Enter themselves (Briefer MVP 已定决策 4). Public so
+     * the Briefer ItemView / a non-LLMView command can reach the active panel
+     * through `plugin.activePanelView()`.
+     */
+    public fillPrompt(text: string): void {
+        // The Briefer often sits in a DIFFERENT sidebar tab than the chat;
+        // focusing a textarea in a hidden leaf is a no-op (probe-fill-prompt
+        // measured this). Reveal first so "click a chip → edit the reply"
+        // actually lands the caret in the visible composer. Still fill-only:
+        // no submit, no steer.
+        try { this.app.workspace.revealLeaf(this.leaf); } catch { /* detached panel */ }
+        this.inputArea.setPromptValue(text);
+        this.inputArea.focus();
+    }
+
+    /** Composer text (Briefer's replace semantics read it, never append). */
+    public getPromptValue(): string {
+        return this.inputArea.getPromptValue();
+    }
+
+    /** Conversation this panel is currently bound to (Briefer keying). */
+    public getActiveConversationId(): string | null {
+        return this.llmService.getActiveSessionId();
+    }
+
+    // ------------------------------------------------------------------
+    // Inline Briefer (BrieferPanelSink + card rendering)
+    // ------------------------------------------------------------------
+
+    getBrieferConversationId(): string | null {
+        return this.getActiveConversationId();
+    }
+
+    /** New turn started: every existing card goes read-only immediately. */
+    brieferRunStarted(): void {
+        this.brieferRunActive = true;
+        this.renderBrieferCards();
+    }
+
+    /** Engine persisted a new/updated card for THIS panel's conversation. */
+    brieferStateChanged(state: BrieferConversationState): void {
+        this.brieferState = state;
+        const newest = state.cards.length > 0 ? state.cards[state.cards.length - 1] : null;
+        if (newest && !this.brieferKnownMessageIds.has(newest.messageId)) {
+            this.brieferKnownMessageIds.add(newest.messageId);
+            // New card → expand it; older cards collapse (single-expanded rule).
+            this.brieferExpandedMessageId = newest.messageId;
+            // A card for the finished run arrived: chips are live again even
+            // when the durable id could not be read (degraded fallback).
+            this.brieferRunActive = false;
+        }
+        if (this.briefDurableMessageId && newest?.messageId === this.briefDurableMessageId) {
+            this.brieferRunActive = false;
+        }
+        this.renderBrieferCards();
+        // Policy B: this may be the moment summary + diagram + decision are
+        // all ready — release the deferred completion notification.
+        this.evaluatePendingCompletion();
+    }
+
+    /** Settings page / disable toggle: repaint existing cards read-only. */
+    public refreshBrieferCards(): void {
+        this.renderBrieferCards();
+    }
+
+    /** Load UI-only state after a replay/switch. Never touches the session. */
+    private async loadBrieferForConversation(): Promise<void> {
+        const conversationId = this.getActiveConversationId();
+        this.brieferState = conversationId
+            ? await this.plugin.brieferBridge.getState(conversationId)
+            : null;
+        this.brieferKnownMessageIds = new Set(
+            (this.brieferState?.cards || []).map((card) => card.messageId),
+        );
+        this.brieferExpandedMessageId = undefined;
+        this.brieferRunActive = false;
+        this.renderBrieferCards();
+    }
+
+    /** Paint the newest 50 cards; every ordering rule lives in core/history. */
+    private renderBrieferCards(): void {
+        const state = this.brieferState;
+        const conversationId = this.getActiveConversationId();
+        if (!state || !conversationId || state.conversationId !== conversationId) {
+            this.chatHistory.syncBrieferCards([]);
+            return;
+        }
+        const settings = this.plugin.settings.briefer;
+        const forceReadOnly = this.brieferRunActive || !settings.enabled;
+        const models = buildVisibleCardModels(state.cards, {
+            expandedMessageId: this.brieferExpandedMessageId,
+            allowNone: true,
+            disableChips: forceReadOnly,
+            forceReadOnly,
+        });
+        this.chatHistory.syncBrieferCards(models);
+    }
+
+    /**
+     * Read the durable assistant message id from the session JSONL (the RPC
+     * stream carries none). Retries briefly: the file write can trail the
+     * settle event by a few ms. Returns null on any failure — the caller
+     * degrades to the run-local id and never loses the card.
+     */
+    private async resolveDurableAssistantMessageId(): Promise<string | null> {
+        const file = this.llmService.getActiveSessionFile();
+        if (!file) return null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+            try {
+                const raw = fs.readFileSync(file, 'utf-8');
+                const lines = raw.split('\n');
+                for (let i = lines.length - 1; i >= 0; i--) {
+                    if (!lines[i]) continue;
+                    let entry: any;
+                    try { entry = JSON.parse(lines[i]); } catch { continue; }
+                    if (entry?.type !== 'message' || entry.message?.role !== 'assistant' || !entry.id) continue;
+                    const blocks = Array.isArray(entry.message.content) ? entry.message.content : [];
+                    const hasText = blocks.some((b: any) => b?.type === 'text' && b.text);
+                    if (hasText) return String(entry.id);
+                }
+            } catch {
+                // retry below
+            }
+            await new Promise((resolve) => window.setTimeout(resolve, 300));
+        }
+        return null;
+    }
+
+    /** Chip click: REPLACE composer text, never submit/steer (验收 4). */
+    private handleBrieferChipClick(model: BrieferCardRenderModel, index: number): void {
+        if (!this.plugin.settings.briefer.enabled) return;
+        const choice = applyChipClick(model, index, this.getPromptValue());
+        if (!choice.applied) return;
+        this.fillPrompt(choice.nextInput);
+        const chip = model.suggestions[index];
+        const conversationId = this.getActiveConversationId();
+        if (conversationId && chip) {
+            // Decision context gets the COMPLETE text (never the 2-line clamp).
+            void this.plugin.brieferBridge.recordChoice(conversationId, chip.fullText);
+        }
+    }
+
+    /**
      * Public rebind used by LLMPlugin.revealPanelById() when a notification's
      * panel was already closed: the replacement panel adopts the SAME
      * conversation (switch_session + read-only replay). No run is started —
@@ -415,6 +608,16 @@ export class LLMView extends ItemView {
             this.inputArea.focus();
         };
         this.chatHistory.onRetry = (prompt) => { void this.retryRun(prompt); };
+        // Inline Briefer (replaces final-summary in SmartPi): chip = fill-only;
+        // header click = single-expanded-card toggle.
+        this.chatHistory.onBrieferChipClick = (model, index) => this.handleBrieferChipClick(model, index);
+        this.chatHistory.onBrieferToggle = (messageId) => {
+            this.brieferExpandedMessageId = this.brieferExpandedMessageId === messageId
+                ? null                 // clicking the open card collapses it
+                : messageId;
+            this.renderBrieferCards();
+        };
+        this.plugin.brieferBridge.registerPanel(this);
 
         // Session-level output list: a NON-scrolling strip above the input so
         // it stays reachable wherever the history is scrolled (the old
@@ -491,6 +694,10 @@ export class LLMView extends ItemView {
         // strip, set_editor_text pre-fills the prompt input. This is the RPC
         // host contract — any pi extension works in Obsidian unmodified.
         this.llmService.setWidgetHandler((key, lines) => {
+            // final-summary is REPLACED by the inline Briefer in SmartPi
+            // (probe-final-summary-suppression.md). The extension still runs
+            // in the agent process — this only stops the duplicate card.
+            if (key === 'final-summary') return;
             this.chatHistory.upsertExtWidget(key, lines);
         });
         this.llmService.setStatusHandler((key, text) => {
@@ -571,10 +778,10 @@ export class LLMView extends ItemView {
  * any parse/IO failure just leaves the panel empty.
  */
 private replaySessionFile(file: string | null, maxRounds = 20): void {
-    if (!file) { this.chatHistory.showEmptyState(); return; }
+    if (!file) { this.chatHistory.showEmptyState(); void this.loadBrieferForConversation(); return; }
     try {
         const raw = fs.readFileSync(file, 'utf-8');
-        type Turn = { role: 'user' | 'assistant'; text: string; tools: string[]; images: string[]; ts: number };
+        type Turn = { role: 'user' | 'assistant'; text: string; tools: string[]; images: string[]; ts: number; id?: string };
         const turns: Turn[] = [];
         for (const line of raw.split('\n')) {
             if (!line) continue;
@@ -600,7 +807,14 @@ private replaySessionFile(file: string | null, maxRounds = 20): void {
                 turns.push({ role: 'user', text, tools: [], images, ts: m.timestamp ?? 0 });
             } else if (m.role === 'assistant') {
                 if (!text && tools.length === 0) continue;
-                turns.push({ role: 'assistant', text, tools, images: [], ts: m.timestamp ?? 0 });
+                turns.push({
+                    role: 'assistant',
+                    text,
+                    tools,
+                    images: [],
+                    ts: m.timestamp ?? 0,
+                    id: typeof e.id === 'string' ? e.id : undefined,
+                });
             }
         }
 
@@ -647,13 +861,17 @@ private replaySessionFile(file: string | null, maxRounds = 20): void {
                 this.chatHistory.addReplayedAssistantTurn(
                     t.text,
                     showTools ? t.tools : [],
-                    new Date(t.ts || Date.now())
+                    new Date(t.ts || Date.now()),
+                    t.id,
                 );
             }
         }
+        // UI-only cards ride on top of the replayed assistant anchors.
+        void this.loadBrieferForConversation();
     } catch {
         // degrade silently: empty panel is the pre-feature behavior
         this.chatHistory.showEmptyState();
+        void this.loadBrieferForConversation();
     }
 }
 
@@ -1074,6 +1292,8 @@ private deleteConversation(entry: SessionEntry): void {
             ? '📌 已排队，Pi 完成当前任务后会执行'
             : '⚡ 已插话，将在当前工具批次结束后送达');
 
+        // The queued message belongs to the same turn's brief delta.
+        this.briefCapture?.addUserMessage(prompt);
         this.llmService.sendRequest({
             prompt,
             streamingBehavior: behavior,
@@ -1122,6 +1342,30 @@ private deleteConversation(entry: SessionEntry): void {
         // session raced a stream event) compare against activeRunId and drop.
         const runId = ++this.runSeq;
         this.activeRunId = runId;
+        // Briefer: one capture per run. The run-local id keys the capture until
+        // the durable assistant message id is read from the session JSONL at
+        // settle (RPC carries no message id; replay anchors use the JSONL id).
+        const brieferEnabled = this.plugin.settings.briefer.enabled;
+        const briefMessageId = `m${runId}-${Date.now()}`;
+        const briefConversationId = this.llmService.getActiveSessionId();
+        const briefCapture = brieferEnabled
+            ? new TurnCapture({
+                conversationId: briefConversationId,
+                messageId: briefMessageId,
+                userText: prompt,
+                backend: this.backend(),
+                model: this.modelLabel(),
+            })
+            : null;
+        this.briefCapture = briefCapture;
+        this.briefDurableMessageId = null;
+        if (briefCapture && briefConversationId) {
+            this.brieferRunActive = true;
+            this.plugin.brieferBridge.beginTurn(briefConversationId);
+            this.renderBrieferCards();
+        }
+        let briefFinalText = '';
+        let briefError: string | null = null;
         // Snapshot the conversation name for this run's alerts (completion /
         // stall / decision point) — 语义 3: notifications from parallel panels
         // must be tellable apart, even after this panel's tab is closed.
@@ -1154,7 +1398,7 @@ private deleteConversation(entry: SessionEntry): void {
             if (images.length > 0) this.inputArea.clearImages();
 
             // Streaming assistant card (chat style: no mode badge)
-            streamingEl = this.chatHistory.addProgressMessage('', 'chat');
+            streamingEl = this.chatHistory.addProgressMessage('', 'chat', briefMessageId);
             this.runCardEl = streamingEl;
             stopArtifactCollector = this.startRunArtifactCollector(streamingEl, isCurrent, ownedPaths);
             let accumulated = '';
@@ -1219,6 +1463,7 @@ private deleteConversation(entry: SessionEntry): void {
                     }
                 },
                 onToolStart: (toolName: string, toolCallId: string, args: unknown) => {
+                    if (briefCapture && this.briefCapture === briefCapture) briefCapture.onToolStart(toolName, toolCallId);
                     if (!isCurrent()) return;
                     this.stopConnectingPoll();
                     // args arrive raw from the RPC payload; ALL display
@@ -1239,6 +1484,9 @@ private deleteConversation(entry: SessionEntry): void {
                     }
                 },
                 onToolEnd: (toolName: string, isError: boolean, result?: string, toolCallId?: string) => {
+                    if (briefCapture && this.briefCapture === briefCapture) {
+                        briefCapture.onToolEnd(toolName, isError, result, toolCallId);
+                    }
                     // A superseded run must not stop the newer run's ticker.
                     if (this.activeRunId === runId) {
                         this.stopToolTicker();
@@ -1291,6 +1539,9 @@ private deleteConversation(entry: SessionEntry): void {
             const finalText = (concise
                 ? (response.result || accumulated)
                 : (accumulated || response.result)) || this.emptyOutputText(response);
+            // Briefer gets the REAL agent text only — never the UI placeholder
+            // ("本轮未启动 agent 任务" is not an assistant message).
+            briefFinalText = response.result || accumulated;
 
             // Finalize the streaming card: markdown via Obsidian's renderer,
             // tool-trace lines preserved above the final text, action buttons.
@@ -1312,12 +1563,19 @@ private deleteConversation(entry: SessionEntry): void {
             // Fresh label here (not activeRunLabel): for the FIRST run of a
             // conversation the auto title only exists now.
             this.cachedLabel = this.conversationLabel();
-            // Policy-routed: silent when the human is already looking at this
-            // panel, Notice when they are elsewhere in Obsidian, OS otherwise.
-            this.notifyUser(
-                'completion',
-                'SmartPi',
-                `${this.statusTag()}「${this.cachedLabel}」 Agent finished — ready for review`);
+            // Policy-routed (2026-12-07 fix 2): when a Briefer is being
+            // generated for this run, DEFER the completion ping until summary
+            // + diagram + decision are all ready. `none` (human on the panel)
+            // never notifies at all. Runs with no Briefer work (disabled /
+            // empty output) keep the old immediate path — there is nothing to
+            // wait for.
+            const completionTitle = 'SmartPi';
+            const completionBody = `${this.statusTag()}「${this.cachedLabel}」 Agent finished — ready for review`;
+            if (briefCapture && briefFinalText) {
+                this.deferCompletionNotification(Date.now(), completionTitle, completionBody);
+            } else {
+                this.notifyUser('completion', completionTitle, completionBody);
+            }
 
             // Run completed in this conversation → persist it as the one the
             // user is in (restart resume + list highlighting).
@@ -1359,6 +1617,9 @@ private deleteConversation(entry: SessionEntry): void {
                             : undefined);
                 }
             }
+            briefError = error.name === 'AbortError'
+                ? 'Request cancelled'
+                : friendlyAgentError(error, this.backend(), this.modelLabel());
             if (error.name === 'AbortError') {
                 this.inputArea.showCancelled();
                 new Notice('Request cancelled');
@@ -1409,6 +1670,42 @@ private deleteConversation(entry: SessionEntry): void {
                     }
                     this.refreshSessionArtifactsBar(sessionId);
                 }
+            }
+            // Briefer: close the capture exactly once (this finally is the
+            // single teardown for success/failure/cancel). Fire-and-forget —
+            // a failed brief must never delay or mask the run's own teardown.
+            if (this.briefCapture === briefCapture) this.briefCapture = null;
+            if (briefCapture) {
+                const activeConversationId = this.llmService.getActiveSessionId();
+                // Durable id first (session JSONL): it is the anchor replay
+                // uses. If it never appears, the run-local id still renders
+                // the card (bottom-anchored fallback), it just won't restore.
+                const durableId = await this.resolveDurableAssistantMessageId();
+                if (durableId) {
+                    this.briefDurableMessageId = durableId;
+                    if (streamingEl) streamingEl.dataset.messageId = durableId;
+                }
+                const briefDelta = briefCapture.finish(
+                    briefFinalText,
+                    briefError,
+                    activeConversationId,
+                    durableId,
+                );
+                if (briefDelta) {
+                    void this.plugin.brieferBridge.handleTurn(briefDelta);
+                    // Deferred completion ping (fix 2): now it has a durable
+                    // message id to match the card against. Every later
+                    // Briefer state update re-evaluates the gate.
+                    this.attachPendingCompletion(briefDelta.lastMessageId);
+                } else if (this.pendingCompletion) {
+                    // No card will appear → nothing to wait for.
+                    this.flushPendingCompletionImmediately();
+                }
+            } else {
+                // Briefer disabled: no new card; existing ones stay read-only.
+                this.brieferRunActive = false;
+                this.renderBrieferCards();
+                if (this.pendingCompletion) this.flushPendingCompletionImmediately();
             }
             this.stopConnectingPoll();
             this.currentAbortController = undefined;
@@ -1688,13 +1985,140 @@ private async handleDialogRequest(req: any): Promise<any> {
      * "how loud" decision has exactly one owner.
      */
     private notifyUser(kind: NotifyKind, title: string, body: string): void {
-        const channel = decideNotify(kind, this.notifyContext());
+        this.emitNotification(decideNotify(kind, this.notifyContext()), title, body);
+    }
+
+    /** One place that actually paints a channel already chosen by policy. */
+    private emitNotification(channel: 'none' | 'notice' | 'os', title: string, body: string): void {
         if (channel === 'none') return;
         if (channel === 'notice') {
             new Notice(`${title}: ${body}`);
             return;
         }
         this.sendOsNotification(title, body);
+    }
+
+    // ------------------------------------------------------------------
+    // Completion notification gated on Briefer readiness (fix 2, policy B)
+    // ------------------------------------------------------------------
+
+    /**
+     * Called from the run's success path instead of notifying immediately.
+     * The durable message id is resolved in `finally`, so it is attached there.
+     */
+    private deferCompletionNotification(settleAt: number, title: string, body: string): void {
+        this.pendingCompletion = {
+            messageId: null,
+            conversationId: this.getActiveConversationId(),
+            settleAt,
+            title,
+            body,
+        };
+        if (this.completionSafetyTimer !== null) window.clearTimeout(this.completionSafetyTimer);
+        // The gate itself also times out; this timer just guarantees someone
+        // evaluates at that moment even when no Briefer state ever arrives
+        // (e.g. the panel was closed while the generator was still running).
+        this.completionSafetyTimer = window.setTimeout(() => {
+            this.completionSafetyTimer = null;
+            this.evaluatePendingCompletion();
+        }, LIMITS.briefReadyTimeoutMs + 50);
+    }
+
+    /** Attach the durable id once it is known (run `finally`). */
+    private attachPendingCompletion(messageId: string | null): void {
+        if (!this.pendingCompletion) return;
+        if (messageId) {
+            this.pendingCompletion.messageId = messageId;
+            // The state may already be in hand (fast/fake runner).
+            this.evaluatePendingCompletion();
+        } else {
+            this.flushPendingCompletionImmediately();
+        }
+    }
+
+    /**
+     * Re-evaluate the deferred completion notification against the freshest
+     * focus context and card readiness. Called on every Briefer state update
+     * and by the safety timer.
+     */
+    private evaluatePendingCompletion(): void {
+        const pending = this.pendingCompletion;
+        if (!pending || !pending.messageId) return;
+        const conversationId = pending.conversationId;
+        // Only trust the in-memory state when it is still the run's own
+        // conversation; after a switch, progress comes from the timeout.
+        const card = this.brieferState
+            && this.brieferState.conversationId === conversationId
+            ? findCard(this.brieferState.cards, pending.messageId)
+            : null;
+        const ready = computeBriefReadyState(card);
+        const result = this.completionGate.evaluate({
+            messageId: pending.messageId,
+            settleAt: pending.settleAt,
+            ready,
+            ctx: this.notifyContext(),
+            now: Date.now(),
+        });
+        if (result.action === 'wait' || result.action === 'already-notified') return;
+
+        this.pendingCompletion = null;
+        if (this.completionSafetyTimer !== null) {
+            window.clearTimeout(this.completionSafetyTimer);
+            this.completionSafetyTimer = null;
+        }
+        if (result.action === 'notify') {
+            this.emitNotification(result.channel, pending.title, pending.body);
+        }
+        this.recordBriefTiming(conversationId, pending.messageId, pending.settleAt, ready, result);
+    }
+
+    /** No Briefer work in flight → original immediate notification path. */
+    private flushPendingCompletionImmediately(): void {
+        const pending = this.pendingCompletion;
+        if (!pending) return;
+        const channel = decideNotify('completion', this.notifyContext());
+        this.emitNotification(channel, pending.title, pending.body);
+        this.pendingCompletion = null;
+        if (this.completionSafetyTimer !== null) {
+            window.clearTimeout(this.completionSafetyTimer);
+            this.completionSafetyTimer = null;
+        }
+    }
+
+    /**
+     * Diagnostic timeline (`<vault>/.smartpi/briefer/<cid>.jsonl`, type
+     * `timing`) — the e2e timings.md is built from it. UI-only, never enters
+     * the agent session.
+     */
+    private recordBriefTiming(
+        conversationId: string | null,
+        messageId: string,
+        settleAt: number,
+        ready: ReturnType<typeof computeBriefReadyState>,
+        result: { action: string; channel: string; notificationAt: number | null; reason: string },
+    ): void {
+        if (!conversationId) return;
+        const record = {
+            type: 'timing',
+            at: new Date().toISOString(),
+            messageId,
+            focusState: this.notifyContext(),
+            settleAt,
+            summaryAt: ready.summaryReadyAt,
+            diagramAt: ready.diagramReadyAt,
+            decisionAt: ready.decisionReadyAt,
+            readyAt: ready.readyAt,
+            notificationAt: result.notificationAt,
+            action: result.action,
+            channel: result.channel,
+            reason: result.reason,
+        };
+        try {
+            void this.plugin.brieferBridge.recordTiming(conversationId, record);
+        } catch (error) {
+            console.error('SmartPi briefer: timing record failed', error);
+        }
+        console.info('[SmartPi briefer] completion timing', JSON.stringify(record));
     }
 
     /**

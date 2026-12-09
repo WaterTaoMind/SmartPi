@@ -140,6 +140,58 @@ export class LLMSettingTab extends PluginSettingTab {
                 this.display();
             }));
 
+        // ------------------------------------------------------------------
+        // Briefer — inline per-turn cards (summary + Mermaid + 3 reply chips)
+        // ------------------------------------------------------------------
+        containerEl.createEl('h3', { text: 'Briefer' });
+        const briefer = this.plugin.settings.briefer;
+
+        new Setting(containerEl)
+            .setName('Enable Briefer')
+            .setDesc('每轮 assistant 回复后插入一张 inline 卡（摘要 + 结构图 + 3 条下一句建议）。关闭后停止生成新卡，已有卡保留为只读历史。')
+            .addToggle(toggle => toggle
+                .setValue(briefer.enabled)
+                .onChange(async (value) => {
+                    briefer.enabled = value;
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName('Summary Model')
+            .setDesc('生成每轮 summary + Mermaid 的模型（不带 --cid，独立调用）。')
+            .addText(text => text
+                .setPlaceholder('openrouter/nvidia/nemotron-3-ultra-550b-a55b:free')
+                .setValue(briefer.summaryModel)
+                .onChange(async (value) => {
+                    if (!value.trim()) return;
+                    briefer.summaryModel = value.trim();
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName('Decision Model')
+            .setDesc('生成 3 段决策解释 + 3 条 chips 的模型（每个 conversation 一个连续 --cid 会话，在 summary 之后发）。')
+            .addText(text => text
+                .setPlaceholder('openrouter/nvidia/nemotron-3-ultra-550b-a55b:free')
+                .setValue(briefer.decisionModel)
+                .onChange(async (value) => {
+                    if (!value.trim()) return;
+                    briefer.decisionModel = value.trim();
+                    await this.plugin.saveSettings();
+                }));
+
+        new Setting(containerEl)
+            .setName('Fallback Model')
+            .setDesc('Summary 或 decision 槽位失败时依次尝试的兜底模型。')
+            .addText(text => text
+                .setPlaceholder('agnes-2.5-flash')
+                .setValue(briefer.fallbackModel)
+                .onChange(async (value) => {
+                    if (!value.trim()) return;
+                    briefer.fallbackModel = value.trim();
+                    await this.plugin.saveSettings();
+                }));
+
         const info = containerEl.createDiv({ cls: 'setting-item-description' });
         info.style.cssText = `
             margin-top: 8px;
