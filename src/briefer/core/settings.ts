@@ -10,9 +10,10 @@ import { BrieferSettings } from './types';
 
 export const DEFAULT_BRIEFER_SETTINGS: BrieferSettings = {
     enabled: true,
-    // nemotron free is the card's default for both slots.
-    summaryModel: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
-    decisionModel: 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free',
+    // Prompt2 (2026-12-09): gemini-3-8-flash for both independent jobs;
+    // agnes-2.5-flash is the single fallback.
+    summaryModel: 'gemini-3-8-flash',
+    decisionModel: 'gemini-3-8-flash',
     fallbackModel: 'agnes-2.5-flash',
 };
 

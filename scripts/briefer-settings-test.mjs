@@ -36,30 +36,30 @@ function check(name, fn) {
 }
 
 const D = core.DEFAULT_BRIEFER_SETTINGS;
-const NEMOTRON = 'openrouter/nvidia/nemotron-3-ultra-550b-a55b:free';
+const GEMINI = 'gemini-3-8-flash';
 
 check('exactly four fields', () => {
     assert.deepEqual(Object.keys(D).sort(), ['decisionModel', 'enabled', 'fallbackModel', 'summaryModel']);
 });
 check('defaults match the task card', () => {
     assert.equal(D.enabled, true);
-    assert.equal(D.summaryModel, NEMOTRON);
-    assert.equal(D.decisionModel, NEMOTRON);
+    assert.equal(D.summaryModel, GEMINI);
+    assert.equal(D.decisionModel, GEMINI);
     assert.equal(D.fallbackModel, 'agnes-2.5-flash');
 });
 check('partial input fills every missing field', () => {
     const s = core.normalizeBrieferSettings({ enabled: false });
     assert.deepEqual(s, {
         enabled: false,
-        summaryModel: NEMOTRON,
-        decisionModel: NEMOTRON,
+        summaryModel: GEMINI,
+        decisionModel: GEMINI,
         fallbackModel: 'agnes-2.5-flash',
     });
 });
 check('empty/invalid values fall back to defaults', () => {
     const s = core.normalizeBrieferSettings({ summaryModel: '   ', decisionModel: 42, fallbackModel: null });
-    assert.equal(s.summaryModel, NEMOTRON);
-    assert.equal(s.decisionModel, NEMOTRON);
+    assert.equal(s.summaryModel, GEMINI);
+    assert.equal(s.decisionModel, GEMINI);
     assert.equal(s.fallbackModel, 'agnes-2.5-flash');
 });
 check('null/undefined input returns the defaults', () => {

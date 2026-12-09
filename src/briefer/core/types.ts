@@ -39,6 +39,10 @@ export const LIMITS = {
     toolOutputTail: 200,
     turnPromptMax: 8000,
     decisionPromptMax: 6000,
+    /** Decision context: last N turns' FINAL TEXTS (not summary text). */
+    recentFinalTexts: 2,
+    /** Per-text cap when serializing recentFinalTexts into the decision prompt. */
+    recentFinalTextMax: 1200,
     recentSummaries: 2,
     /** Chat renders at most the newest N cards (state keeps every turn). */
     uiWindow: 50,
@@ -216,6 +220,16 @@ export interface BrieferConversationState {
     lastMessageId: string | null;
     /** Text of the suggestion the user clicked last (decision context). */
     lastChosen: string | null;
+    /**
+     * Last N turns' FINAL TEXTS (oldest first), the decision prompt's
+     * cross-turn context. Deliberately NOT summary text: decision and summary
+     * are independent jobs (Prompt2 已定决策 1).
+     */
+    recentFinalTexts: string[];
+    /** SHA-256 prefix of the effective summary.md used for this conversation. */
+    promptVersionSummary: string | null;
+    /** SHA-256 prefix of the effective decision.md used for this conversation. */
+    promptVersionDecision: string | null;
     /** Settings snapshot used for this conversation's generations. */
     settings: BrieferSettings;
     updatedAt: number;
@@ -241,21 +255,53 @@ export interface BrieferConfig {
     decisionModels: string[];
     turnTimeoutMs: number;
     decisionTimeoutMs: number;
+    /** Optional prompts directory override (tests / alternate hosts). */
+    promptsDir?: string;
 }
 
 export const DEFAULT_BRIEFER_CONFIG: BrieferConfig = {
     llmPath: '',
     userPath: '',
     dbPath: '',
-    // Measured 2026-12-07 on the real e2e prompt (577 chars): goss 5.1s,
-    // qwen4-35b-a3b 6.9s, agnes 12.1s, nemotron-free 14.8s (turn). Speed is
-    // a hard product constraint (summary ≤8s, full card ≤15s), so the
-    // measured-fast models lead and agnes stays as the last resort.
-    turnModels: ['goss', 'openrouter/qwen/qwen4-35b-a3b', 'agnes-2.5-flash'],
-    decisionModels: ['openrouter/qwen/qwen4-35b-a3b', 'goss', 'agnes-2.5-flash'],
+    // Prompt2 (2026-12-09): both jobs default to gemini-3-8-flash, with
+    // agnes-2.5-flash as the single fallback. The engine derives the actual
+    // pools from BrieferSettings, so this is only the CLI-level default.
+    turnModels: ['gemini-3-8-flash', 'agnes-2.5-flash'],
+    decisionModels: ['gemini-3-8-flash', 'agnes-2.5-flash'],
     turnTimeoutMs: 20000,
     decisionTimeoutMs: 25000,
 };
+
+/**
+ * Minimal host adapter contract (Prompt2 范围 6). A host other than SmartPi
+ * (e.g. an OpenCode plugin) only implements:
+ *   - captureTurn(): produce the deliverable (finalText), userModel pieces and
+ *     conversation identity; the core never reads the host's UI.
+ *   - render(state): paint the cards the core persists.
+ * The core engine owns summary/decision calls, cid chaining, prompt loading,
+ * schema validation and fallbacks.
+ */
+export interface BrieferAdapterCapture {
+    /** Host conversation key (SmartPi: durable agent session id). */
+    conversationId: string;
+    /** Durable id of the assistant message that receives the card. */
+    messageId: string;
+    /** Session goal (first meaningful user request). */
+    goal: string;
+    /** This turn's user message(s), in order. */
+    userTexts: string[];
+    /** The agent's final deliverable for this turn. */
+    finalText: string;
+    /** Suggestion the user clicked last, if any. */
+    lastChosen: string | null;
+    /** Last N final texts, oldest first (host may pass []). */
+    recentFinalTexts: string[];
+}
+
+export interface BrieferAdapter {
+    captureTurn(): Promise<BrieferAdapterCapture | null>;
+    render(state: BrieferConversationState): void;
+}
 
 /** Storage contract. Implementations must make `write` atomic. */
 export interface BrieferStore {

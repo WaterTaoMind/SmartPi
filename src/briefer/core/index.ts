@@ -8,6 +8,7 @@ export * from './history';
 export * from './text';
 export * from './schema';
 export * from './prompt';
+export * from './promptLibrary';
 export * from './llm';
 export * from './store';
 export * from './render';

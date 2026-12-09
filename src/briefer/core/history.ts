@@ -338,6 +338,11 @@ export function migrateState(raw: any, settingsFallback?: BrieferSettings): Brie
         cards,
         lastMessageId: typeof raw.lastMessageId === 'string' ? raw.lastMessageId : null,
         lastChosen: typeof raw.lastChosen === 'string' ? raw.lastChosen : null,
+        recentFinalTexts: Array.isArray(raw.recentFinalTexts)
+            ? raw.recentFinalTexts.filter((t: unknown) => typeof t === 'string').slice(-LIMITS.recentFinalTexts)
+            : [],
+        promptVersionSummary: typeof raw.promptVersionSummary === 'string' ? raw.promptVersionSummary : null,
+        promptVersionDecision: typeof raw.promptVersionDecision === 'string' ? raw.promptVersionDecision : null,
         settings,
         updatedAt: Number(raw.updatedAt) || Date.now(),
     };
@@ -353,6 +358,9 @@ export function emptyState(conversationId: string, now: number, settings?: Brief
         cards: [],
         lastMessageId: null,
         lastChosen: null,
+        recentFinalTexts: [],
+        promptVersionSummary: null,
+        promptVersionDecision: null,
         settings: normalizeBrieferSettings(settings || DEFAULT_BRIEFER_SETTINGS),
         updatedAt: now,
     };

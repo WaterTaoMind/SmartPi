@@ -160,7 +160,7 @@ export class LLMSettingTab extends PluginSettingTab {
             .setName('Summary Model')
             .setDesc('生成每轮 summary + Mermaid 的模型（不带 --cid，独立调用）。')
             .addText(text => text
-                .setPlaceholder('openrouter/nvidia/nemotron-3-ultra-550b-a55b:free')
+                .setPlaceholder('gemini-3-8-flash')
                 .setValue(briefer.summaryModel)
                 .onChange(async (value) => {
                     if (!value.trim()) return;
@@ -170,9 +170,9 @@ export class LLMSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName('Decision Model')
-            .setDesc('生成 3 段决策解释 + 3 条 chips 的模型（每个 conversation 一个连续 --cid 会话，在 summary 之后发）。')
+            .setDesc('生成 3 段决策解释 + 2–3 条 chips 的模型（每个 conversation 一个连续 --cid 会话，与 summary 独立并行）。')
             .addText(text => text
-                .setPlaceholder('openrouter/nvidia/nemotron-3-ultra-550b-a55b:free')
+                .setPlaceholder('gemini-3-8-flash')
                 .setValue(briefer.decisionModel)
                 .onChange(async (value) => {
                     if (!value.trim()) return;

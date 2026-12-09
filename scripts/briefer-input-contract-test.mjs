@@ -96,6 +96,7 @@ const engine = new CORE.BrieferEngine({
     store: new CORE.NodeFsBrieferStore(tmp),
     runner,
     config: { llmPath: 'llm', userPath: tmp, dbPath: path.join(tmp, 'logs.db') },
+    promptsDir: path.join(ROOT, 'src', 'briefer', 'core', 'prompts'),
     now: () => 1000,
 });
 await engine.handleTurn(deliverableDelta());

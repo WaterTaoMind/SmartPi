@@ -1,17 +1,18 @@
 /**
  * Briefer engine: one turn in → one inline card out.
  *
- * Flow (task card 范围 2 / 验收 8):
- * 1. mark the turn seen, capture the goal + the last 2 summaries
- * 2. summary+diagram call (NO --cid) — the card paints as soon as this lands
- *    (首屏目标 ≤5s)
- * 3. decision call (with the conversation's continuous --cid) — STRICTLY
- *    AFTER the summary, then the SAME card is updated in place
- *    (完整卡目标 ≤15s; stagger avoids same-provider queueing)
+ * Prompt2 flow (2026-12-09):
+ * 1. mark the turn seen, capture the goal + the last 2 FINAL TEXTS
+ * 2. paint a deterministic provisional card immediately (never a blank card)
+ * 3. run the two INDEPENDENT jobs in parallel:
+ *    - summary: one call, NO --cid, input = finalText only
+ *    - decision: one continuous --cid conversation per chat, input =
+ *      userModel + finalText + lastChosen + recentFinalTexts
+ *    Each half writes its own card patch; neither waits for the other and
+ *    neither reads the other's output. Failures degrade independently.
  *
  * Cards are UI-only: the engine touches the Briefer store and the llm CLI,
- * never the agent session. Failures degrade to a complete fallback card —
- * the chat must never show a blank card.
+ * never the agent session.
  */
 import {
     BrieferConfig,
@@ -26,10 +27,11 @@ import {
     TurnDelta,
 } from './types';
 import { DEFAULT_BRIEFER_SETTINGS, modelPool, normalizeBrieferSettings } from './settings';
-import { emptyState, nextTurnIndex, recentSummaries, upsertCard } from './history';
+import { emptyState, nextTurnIndex, upsertCard } from './history';
 import { countSentences, extractJsonObject } from './text';
 import { fallbackDecisionBrief, fallbackTurnBrief, normalizeDecisionBrief, normalizeTurnBrief } from './schema';
-import { buildDecisionPrompt, buildDecisionSystemPrompt, buildTurnPrompt, buildTurnSystemPrompt, promptTag, splitTurn } from './prompt';
+import { promptTag, renderDecisionPrompt, renderSummaryPrompt, splitTurn } from './prompt';
+import { loadPromptTemplate, PROMPT_SYSTEM, resolvePromptsDir } from './promptLibrary';
 import { isMissingConversationError, LlmRunner, LlmCallResult } from './llm';
 
 export type BrieferPhase = 'pending' | 'summary' | 'decision' | 'done' | 'error';
@@ -41,6 +43,8 @@ export interface BrieferEngineOptions {
     settings?: BrieferSettings;
     now?: () => number;
     onUpdate?: (state: BrieferConversationState, phase: BrieferPhase) => void;
+    /** Prompt directory override; defaults to the bundled/core prompts dir. */
+    promptsDir?: string;
 }
 
 interface ModelResult<T> {
@@ -60,6 +64,9 @@ export class BrieferEngine {
     private settings: BrieferSettings;
     private now: () => number;
     private onUpdate?: (state: BrieferConversationState, phase: BrieferPhase) => void;
+    private promptsDir: string;
+    /** Log a broken prompt file once per message, not once per turn. */
+    private warnedPromptErrors = new Set<string>();
     /** Per-conversation serialization of read-modify-write cycles. */
     private chains = new Map<string, Promise<unknown>>();
 
@@ -70,6 +77,7 @@ export class BrieferEngine {
         this.settings = normalizeBrieferSettings(options.settings || DEFAULT_BRIEFER_SETTINGS);
         this.now = options.now || (() => Date.now());
         this.onUpdate = options.onUpdate;
+        this.promptsDir = options.promptsDir || options.config.promptsDir || resolvePromptsDir();
         this.applyModelPools();
     }
 
@@ -89,6 +97,11 @@ export class BrieferEngine {
             turn: this.config.turnModels.slice(),
             decision: this.config.decisionModels.slice(),
         };
+    }
+
+    /** Exposed for diagnostics/reuse: where the editable prompt files live. */
+    getPromptsDir(): string {
+        return this.promptsDir;
     }
 
     private applyModelPools(): void {
@@ -115,7 +128,10 @@ export class BrieferEngine {
 
     private async loadOrCreate(conversationId: string): Promise<BrieferConversationState> {
         const existing = await this.store.read(conversationId);
-        if (existing && existing.conversationId === conversationId) return existing;
+        if (existing && existing.conversationId === conversationId) {
+            if (!Array.isArray(existing.recentFinalTexts)) existing.recentFinalTexts = [];
+            return existing;
+        }
         return emptyState(conversationId, this.now(), this.settings);
     }
 
@@ -139,8 +155,8 @@ export class BrieferEngine {
     /**
      * Entry point per SmartPi turn. `delta.lastMessageId` is the durable
      * assistant message id (the DOM anchor and card key). Resolves with the
-     * final state; the summary card is persisted BEFORE the decision call so
-     * the UI can paint it early.
+     * final state; the provisional card is persisted BEFORE either model
+     * call so the UI can paint immediately.
      */
     async handleTurn(delta: TurnDelta): Promise<BrieferConversationState> {
         const conversationId = delta.conversationId;
@@ -161,14 +177,15 @@ export class BrieferEngine {
                 state.agentSessionId = state.agentSessionId || conversationId;
                 state.settings = { ...this.settings };
                 state.lastMessageId = delta.lastMessageId;
-                // History FOR PROMPTS excludes this turn's own card.
-                const previous = recentSummaries(state.cards, delta.lastMessageId);
+                // Context for THIS turn's decision = previous turns only.
+                const previousFinalTexts = (state.recentFinalTexts || [])
+                    .slice(-LIMITS.recentFinalTexts);
                 state.updatedAt = now;
                 await this.store.write(conversationId, state);
                 this.notify(state, 'pending');
-                return { state, previous };
+                return { state, previousFinalTexts };
             });
-            const { state: snapshot, previous } = prepared;
+            const { state: snapshot, previousFinalTexts } = prepared;
 
             try {
                 await this.store.appendEvent(conversationId, {
@@ -185,9 +202,8 @@ export class BrieferEngine {
                 // The event stream is diagnostics only — never gate on it.
             }
 
-            // 1) First paint: insert a deterministic card IMMEDIATELY (the free
-            // models can take 20s+; an empty/blank card is worse than an
-            // honest provisional summary). The model summary replaces it.
+            // 1) First paint: deterministic card IMMEDIATELY. The model
+            // summary replaces the summary half; decision lands separately.
             const provisional = fallbackTurnBrief(delta, this.now());
             await this.writeCard(conversationId, {
                 summary: provisional.summary,
@@ -202,55 +218,55 @@ export class BrieferEngine {
                 decisionAt: null,
             }, 'summary', { messageId: delta.lastMessageId });
 
-            // 2) Summary + diagram — DELIVERABLE ONLY (finalText).
-            let brief: TurnBrief;
-            try {
-                brief = await this.generateTurn(delta, snapshot, previous, deadline);
-            } catch {
-                brief = fallbackTurnBrief(delta, this.now());
-            }
-            const summaryAt = this.now();
-            await this.writeCard(conversationId, {
-                summary: brief.summary,
-                diagram: brief.diagram,
-                explanation: null,
-                suggestions: [],
-                decisionPending: true,
-                provisional: false,
-                fallback: !!brief.fallback,
-                summaryAt,
-                diagramAt: summaryAt,
-                decisionAt: null,
-                summaryModel: brief.model,
-            }, 'summary', { messageId: delta.lastMessageId });
+            // 2) Two independent jobs, started together. Each one owns its
+            // failure path and writes its own half of the card.
+            const summaryJob = (async (): Promise<TurnBrief> => {
+                const result = await this.generateTurn(delta, deadline);
+                const summaryAt = this.now();
+                await this.writeCard(conversationId, {
+                    summary: result.brief.summary,
+                    diagram: result.brief.diagram,
+                    decisionPending: true,
+                    provisional: false,
+                    fallback: !!result.brief.fallback,
+                    summaryAt,
+                    diagramAt: summaryAt,
+                    summaryModel: result.brief.model,
+                    promptVersionSummary: result.promptVersion,
+                }, 'summary', { messageId: delta.lastMessageId });
+                return result.brief;
+            })();
 
-            // 2) Decision — only after the summary landed (stagger). Past the
-            // whole-brief deadline it degrades immediately instead of starting
-            // another (possibly slow) call.
-            let decision: DecisionBrief;
-            let cid: string | null = snapshot.brieferCid;
-            try {
-                if (this.now() >= deadline) {
-                    decision = fallbackDecisionBrief(delta, this.now());
-                } else {
-                    const result = await this.generateDecision(delta, snapshot, previous, brief, deadline);
-                    decision = result.brief;
-                    cid = result.cid;
+            const decisionJob = (async (): Promise<DecisionBrief> => {
+                const result = await this.generateDecision(delta, snapshot, previousFinalTexts, deadline);
+                await this.writeCard(conversationId, {
+                    explanation: result.brief.explanation,
+                    suggestions: result.brief.suggestions,
+                    decisionPending: false,
+                    fallback: !!result.brief.fallback,
+                    decisionAt: this.now(),
+                    decisionModel: result.brief.model,
+                    brieferCid: result.cid,
+                    promptVersionDecision: result.promptVersion,
+                }, 'done', { messageId: delta.lastMessageId });
+                return result.brief;
+            })();
+
+            await Promise.all([summaryJob, decisionJob]);
+
+            // 3) Remember this turn's final text for the NEXT decision.
+            await this.enqueue(conversationId, async () => {
+                const state = await this.loadOrCreate(conversationId);
+                const finalText = (delta.finalText || '').trim();
+                if (finalText) {
+                    state.recentFinalTexts = [...(state.recentFinalTexts || []), finalText]
+                        .slice(-LIMITS.recentFinalTexts);
                 }
-            } catch {
-                decision = fallbackDecisionBrief(delta, this.now());
-            }
-            const final = await this.writeCard(conversationId, {
-                explanation: decision.explanation,
-                suggestions: decision.suggestions,
-                decisionPending: false,
-                provisional: false,
-                fallback: !!(brief.fallback || decision.fallback),
-                decisionAt: this.now(),
-                decisionModel: decision.model,
-                brieferCid: cid,
-            }, 'done', { messageId: delta.lastMessageId });
-            return final;
+                state.updatedAt = this.now();
+                await this.store.write(conversationId, state);
+            });
+
+            return (await this.getState(conversationId)) || snapshot;
         } catch (error) {
             // Never silent: a swallowed store failure once left the Briefer
             // stuck on "正在生成" forever.
@@ -296,12 +312,16 @@ export class BrieferEngine {
             explanation?: any;
             suggestions?: any[];
             decisionPending?: boolean;
+            provisional?: boolean;
             fallback?: boolean;
             summaryAt?: number | null;
+            diagramAt?: number | null;
             decisionAt?: number | null;
             summaryModel?: string;
             decisionModel?: string;
             brieferCid?: string | null;
+            promptVersionSummary?: string;
+            promptVersionDecision?: string;
         },
         phase: BrieferPhase,
         base?: { messageId: string; userText?: string },
@@ -310,10 +330,25 @@ export class BrieferEngine {
             const state = await this.loadOrCreate(conversationId);
             const messageId = base?.messageId;
             if (!messageId) return state;
-            const { brieferCid, ...cardPatch } = patch;
+            const {
+                brieferCid,
+                promptVersionSummary,
+                promptVersionDecision,
+                fallback,
+                provisional,
+                ...cardPatch
+            } = patch;
             const existing = state.cards.find((c) => c.messageId === messageId);
             const card: BrieferTurnCard = existing
-                ? { ...existing, ...(cardPatch as Partial<BrieferTurnCard>) }
+                ? {
+                    ...existing,
+                    ...(cardPatch as Partial<BrieferTurnCard>),
+                    // A later successful half must never clear an earlier
+                    // failure flag; likewise the decision half must not clear
+                    // the provisional-summary flag before the summary lands.
+                    fallback: !!(existing.fallback || fallback),
+                    provisional: provisional === undefined ? existing.provisional : !!provisional,
+                }
                 : {
                     turnIndex: nextTurnIndex(state.cards),
                     conversationId,
@@ -334,7 +369,9 @@ export class BrieferEngine {
                 };
             state.cards = upsertCard(state.cards, card);
             state.lastMessageId = messageId;
-            if (patch.brieferCid !== undefined) state.brieferCid = patch.brieferCid;
+            if (brieferCid !== undefined) state.brieferCid = brieferCid;
+            if (promptVersionSummary !== undefined) state.promptVersionSummary = promptVersionSummary;
+            if (promptVersionDecision !== undefined) state.promptVersionDecision = promptVersionDecision;
             state.settings = { ...this.settings };
             state.updatedAt = this.now();
             await this.store.write(conversationId, state);
@@ -343,16 +380,23 @@ export class BrieferEngine {
         });
     }
 
+    /** Log a broken/missing prompt file once; the loader already fell back. */
+    private warnPromptOnce(kind: 'summary' | 'decision', error: string | null): void {
+        if (!error || this.warnedPromptErrors.has(error)) return;
+        this.warnedPromptErrors.add(error);
+        console.warn(`SmartPi briefer: ${kind} prompt fell back to built-in template — ${error}`);
+    }
+
     private async generateTurn(
         delta: TurnDelta,
-        _state: BrieferConversationState,
-        _previous: string[],
         deadline: number,
-    ): Promise<TurnBrief> {
+    ): Promise<{ brief: TurnBrief; promptVersion: string }> {
+        const template = loadPromptTemplate('summary', this.promptsDir);
+        this.warnPromptOnce('summary', template.error);
         const { deliverable } = splitTurn(delta);
-        const system = buildTurnSystemPrompt();
-        // STRICT: summary/diagram see the final deliverable nothing else.
-        const prompt = buildTurnPrompt({ deliverable });
+        // STRICT: summary sees the final deliverable and nothing else.
+        const prompt = renderSummaryPrompt(template.text, deliverable);
+        const system = PROMPT_SYSTEM.summary;
         for (const model of this.config.turnModels) {
             const remaining = deadline - this.now();
             if (remaining <= 0) break;
@@ -369,32 +413,33 @@ export class BrieferEngine {
                 if (!raw) continue;
                 const brief = normalizeTurnBrief(raw, delta, this.now(), model);
                 if (brief.fallback && countSentences(brief.summary) === 0) continue;
-                return brief;
+                return { brief, promptVersion: template.version };
             } catch {
                 // try the next model (primary → fallback)
             }
         }
-        return fallbackTurnBrief(delta, this.now());
+        return { brief: fallbackTurnBrief(delta, this.now()), promptVersion: template.version };
     }
 
     private async generateDecision(
         delta: TurnDelta,
         state: BrieferConversationState,
-        previous: string[],
-        brief: TurnBrief,
+        previousFinalTexts: string[],
         deadline: number,
-    ): Promise<{ brief: DecisionBrief; cid: string | null }> {
+    ): Promise<{ brief: DecisionBrief; cid: string | null; promptVersion: string }> {
+        const template = loadPromptTemplate('decision', this.promptsDir);
+        this.warnPromptOnce('decision', template.error);
         const { deliverable } = splitTurn(delta);
         const tag = promptTag(delta);
-        const system = buildDecisionSystemPrompt();
-        const prompt = buildDecisionPrompt({
+        // INDEPENDENT: no summary text, no currentSummary. The decision job
+        // reads the deliverable itself.
+        const prompt = renderDecisionPrompt(template.text, {
             goal: state.goal,
-            recentSummaries: previous.slice(-LIMITS.recentSummaries),
-            lastChosen: state.lastChosen,
             deliverable,
-            currentSummary: brief.summary,
-            tag,
+            lastChosen: state.lastChosen,
+            recentFinalTexts: previousFinalTexts,
         });
+        const system = PROMPT_SYSTEM.decision;
 
         const tryWith = async (cid: string | null): Promise<ModelResult<DecisionBrief> | null> => {
             for (const model of this.config.decisionModels) {
@@ -435,11 +480,27 @@ export class BrieferEngine {
 
         if (state.brieferCid) {
             const continued = await tryWith(state.brieferCid);
-            if (continued) return { brief: continued.value, cid: continued.conversationId };
+            if (continued) {
+                return {
+                    brief: continued.value,
+                    cid: continued.conversationId,
+                    promptVersion: template.version,
+                };
+            }
         }
         // Seed a fresh decision conversation (also the cid-recovery path).
         const seeded = await tryWith(null);
-        if (seeded) return { brief: seeded.value, cid: seeded.conversationId };
-        return { brief: fallbackDecisionBrief(delta, this.now()), cid: null };
+        if (seeded) {
+            return {
+                brief: seeded.value,
+                cid: seeded.conversationId,
+                promptVersion: template.version,
+            };
+        }
+        return {
+            brief: fallbackDecisionBrief(delta, this.now()),
+            cid: null,
+            promptVersion: template.version,
+        };
     }
 }

@@ -108,7 +108,11 @@ async function runTurns(engine, count) {
 // ---------------------------------------------------------------------------
 const store = memoryStore();
 const runner = makeRunner();
-const engine = new core.BrieferEngine({ store, runner, config: {}, settings: SETTINGS, now: () => 1 });
+const engine = new core.BrieferEngine({
+    store, runner, config: {}, settings: SETTINGS,
+    promptsDir: path.join(ROOT, 'src', 'briefer', 'core', 'prompts'),
+    now: () => 1,
+});
 await runTurns(engine, 2);
 
 const summaryCalls = runner.calls.filter((c) => c.system.includes('简报'));
@@ -123,9 +127,12 @@ check('summary calls never carry a cid and are not logged', () => {
         assert.equal(call.log, false);
     }
 });
-check('decision call is strictly AFTER the summary call (stagger)', () => {
-    assert.ok(decisionCalls[0].at > summaryCalls[0].at);
-    assert.ok(decisionCalls[1].at > summaryCalls[1].at);
+check('summary and decision are independent jobs (no summary text in decision)', () => {
+    // Prompt2: decision no longer waits for or receives the summary.
+    for (const call of decisionCalls) {
+        assert.ok(!call.prompt.includes('摘要 1。这是第二句。'), 'summary output leaked into decision');
+        assert.ok(!call.prompt.includes('本轮摘要'), 'decision still depends on summary');
+    }
 });
 check('first decision seeds: log + discoverCid, no cid', () => {
     assert.equal(decisionCalls[0].cid, null);
@@ -146,14 +153,20 @@ check('engine model pools = slot then fallback', () => {
 // ---------------------------------------------------------------------------
 const fbStore = memoryStore();
 const fbRunner = makeRunner({ fail: new Set(['S', 'D']) });
-const fbEngine = new core.BrieferEngine({ store: fbStore, runner: fbRunner, config: {}, settings: SETTINGS, now: () => 1 });
+const fbEngine = new core.BrieferEngine({
+    store: fbStore, runner: fbRunner, config: {}, settings: SETTINGS,
+    promptsDir: path.join(ROOT, 'src', 'briefer', 'core', 'prompts'),
+    now: () => 1,
+});
 await runTurns(fbEngine, 1);
-const models = fbRunner.calls.map((c) => c.model);
+// Prompt2 runs both jobs in parallel, so filter by job instead of call index.
+const fbSummaryModels = fbRunner.calls.filter((c) => c.system.includes('简报')).map((c) => c.model);
+const fbDecisionModels = fbRunner.calls.filter((c) => c.system.includes('决策助手')).map((c) => c.model);
 check('summary falls back S → F', () => {
-    assert.deepEqual(models.slice(0, 2), ['S', 'F']);
+    assert.deepEqual(fbSummaryModels, ['S', 'F']);
 });
 check('decision falls back D → F', () => {
-    assert.deepEqual(models.slice(2), ['D', 'F']);
+    assert.deepEqual(fbDecisionModels, ['D', 'F']);
 });
 
 // ---------------------------------------------------------------------------
@@ -161,7 +174,11 @@ check('decision falls back D → F', () => {
 // ---------------------------------------------------------------------------
 const badStore = memoryStore();
 const badRunner = makeRunner();
-const badEngine = new core.BrieferEngine({ store: badStore, runner: badRunner, config: {}, settings: SETTINGS, now: () => 1 });
+const badEngine = new core.BrieferEngine({
+    store: badStore, runner: badRunner, config: {}, settings: SETTINGS,
+    promptsDir: path.join(ROOT, 'src', 'briefer', 'core', 'prompts'),
+    now: () => 1,
+});
 await badEngine.handleTurn(delta(1));
 const saved = badStore.files.get('conv-llm');
 saved.brieferCid = 'bad-cid';
@@ -188,7 +205,11 @@ check('re-seed call sequence: bad cid → seed (no cid)', () => {
 // ---------------------------------------------------------------------------
 const promptStore = memoryStore();
 const promptRunner = makeRunner();
-const promptEngine = new core.BrieferEngine({ store: promptStore, runner: promptRunner, config: {}, settings: SETTINGS, now: () => 1 });
+const promptEngine = new core.BrieferEngine({
+    store: promptStore, runner: promptRunner, config: {}, settings: SETTINGS,
+    promptsDir: path.join(ROOT, 'src', 'briefer', 'core', 'prompts'),
+    now: () => 1,
+});
 for (let n = 1; n <= 4; n++) {
     await promptEngine.handleTurn(delta(n, {
         events: [
@@ -218,20 +239,21 @@ check('summary prompt carries no tool trace', () => {
     assert.ok(!lastSummary.prompt.includes('工具：'), 'tool line leaked into summary prompt');
     assert.ok(!lastSummary.prompt.includes('bash'), 'tool name leaked into summary prompt');
 });
-check('decision prompt carries user text + final deliverable + last 2 summaries', () => {
+check('decision prompt carries user text + final deliverable + last 2 FINAL TEXTS', () => {
     assert.ok(lastDecision.prompt.includes('用户目标 4'), 'user text missing');
     assert.ok(lastDecision.prompt.includes('FINAL-4'), 'final text missing');
-    assert.ok(lastDecision.prompt.includes('摘要 2'));
-    assert.ok(lastDecision.prompt.includes('摘要 3'));
-    assert.ok(!lastDecision.prompt.includes('摘要 1'));
-    assert.ok(!lastDecision.prompt.includes('FINAL-1'));
+    assert.ok(lastDecision.prompt.includes('FINAL-2'), 'recent final text 2 missing');
+    assert.ok(lastDecision.prompt.includes('FINAL-3'), 'recent final text 3 missing');
+    assert.ok(!lastDecision.prompt.includes('FINAL-1'), 'window should be the last 2 only');
+    assert.ok(!lastDecision.prompt.includes('摘要 2'), 'summary text must not enter decision');
 });
 check('decision prompt carries no tool trace', () => {
     assert.ok(!/x{150,}/.test(lastDecision.prompt), 'tool tail leaked into decision prompt');
     assert.ok(!lastDecision.prompt.includes('工具：'), 'tool line leaked into decision prompt');
 });
-check('decision prompt receives the current summary', () => {
-    assert.ok(lastDecision.prompt.includes('本轮摘要'));
+check('decision prompt does NOT receive the current summary', () => {
+    assert.ok(!lastDecision.prompt.includes('本轮摘要'));
+    assert.ok(!lastDecision.prompt.includes('摘要 1。这是第二句。'));
 });
 
 if (failures.length > 0) {
@@ -244,7 +266,7 @@ console.log(JSON.stringify({
     summaryCids: summaryCalls.map((c) => c.cid),
     decisionCids: decisionCalls.map((c) => c.cid),
     decisionSeeded: decisionCalls.map((c) => c.discoverCid),
-    fallbackModels: models,
+    fallbackModels: { summary: fbSummaryModels, decision: fbDecisionModels },
     reseedCids: badRunner.calls.filter((c) => c.system.includes('决策助手')).map((c) => c.cid),
     promptLengths: [lastSummary.prompt.length, lastDecision.prompt.length],
 }));

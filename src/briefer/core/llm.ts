@@ -105,6 +105,7 @@ export function resolveBrieferConfig(overrides: Partial<BrieferConfig> = {}): Br
         dbPath: overrides.dbPath || path.join(userPath, 'smartpi-briefer-logs.db'),
         turnModels: overrides.turnModels || DEFAULT_BRIEFER_CONFIG.turnModels,
         decisionModels: overrides.decisionModels || DEFAULT_BRIEFER_CONFIG.decisionModels,
+        promptsDir: overrides.promptsDir,
     };
 }
 
