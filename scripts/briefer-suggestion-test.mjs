@@ -139,7 +139,9 @@ check('prompt states the ≤100 target as a SOFT constraint', () => {
     const system = CORE.buildDecisionSystemPrompt();
     assert.ok(system.includes('100'), 'soft target missing');
     assert.ok(system.includes('软建议') || system.includes('尽量'), 'soft wording missing');
-    assert.ok(!system.includes('硬'), 'prompt should not describe a hard cap');
+    // The prompt may use "硬" for USER constraints ("硬约束"); only the
+    // ≤100-char target must stay soft. Check adjacency, not the bare word.
+    assert.ok(!/100\s*字[^。\n]*硬|硬[^。\n]*100\s*字/.test(system), 'prompt should not describe the ≤100 target as a hard cap');
 });
 
 // ---------------------------------------------------------------------------
