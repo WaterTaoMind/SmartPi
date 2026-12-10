@@ -1493,7 +1493,14 @@ export class PiAgentService {
                 // One low-level agent run finished — accumulate the final
                 // text snapshot (may be followed by queued continuations).
                 const { text, error } = this.extractRunInfo(event);
-                this.runFinalText = text;
+                // Prime fires agent_end once per INTERNAL run. A later
+                // continuation/autonomous "already done" round can carry no
+                // text; overwriting the previous snapshot with it erased the
+                // real answer when that answer arrived only in agent_end
+                // (no text deltas to fall back on at settle) — the UI then
+                // rendered "no response" although the reply was written.
+                // Keep the last NON-EMPTY internal-run snapshot.
+                if (text) this.runFinalText = text;
                 if (this.settleOnAgentEnd) {
                     // Prime-agent: agent_end is per-internal-run, NOT the end
                     // of the request. Retry chains, compaction continuations
@@ -1505,8 +1512,11 @@ export class PiAgentService {
                     // re-arms it, and only quiet settles the run. Provider
                     // errors are judged terminal at settle time too — a 429
                     // turn followed by auto_retry_start must not fail early.
-                    this.primeLastRunText = text;
-                    this.primeLastRunError = error;
+                    // Same per-internal-run rule for the error verdict: a
+                    // later empty continuation must not erase either the last
+                    // real answer or the last provider error seen.
+                    if (text) this.primeLastRunText = text;
+                    if (error) this.primeLastRunError = error;
                     if (this.primeChildren.size > 0) {
                         // The parent's turn ended, but a child is still
                         // working — the request is NOT over. Defer without a

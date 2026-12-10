@@ -32,6 +32,7 @@ import {
     LIMITS,
 } from '../briefer/core';
 import { CompletionGate } from '../briefer/smartpi/notifyGate';
+import { extractLastAssistantTextSince } from '../core/durableReply';
 import * as fs from 'fs';
 
 /**
@@ -482,6 +483,26 @@ export class LLMView extends ItemView implements BrieferPanelSink {
             model.mermaidTrust = this.plugin.settings.brieferMermaidTrust !== false;
         }
         this.chatHistory.syncBrieferCards(models);
+    }
+
+    /**
+     * Last-resort final text for a run whose RPC events produced none: the
+     * last assistant message written to the session JSONL at/after the run
+     * started. Retries briefly because the file write can trail settle.
+     */
+    private async readDurableAssistantTextSince(sinceMs: number): Promise<string | null> {
+        const file = this.llmService.getActiveSessionFile();
+        if (!file) return null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+            try {
+                const text = extractLastAssistantTextSince(fs.readFileSync(file, 'utf-8'), sinceMs);
+                if (text) return text;
+            } catch {
+                // retry below
+            }
+            await new Promise((resolve) => window.setTimeout(resolve, 150));
+        }
+        return null;
     }
 
     /**
@@ -1541,12 +1562,25 @@ private deleteConversation(entry: SessionEntry): void {
             // Concise: the agent's own final text is the result (accumulated
             // would also carry prime's intermediate internal-run texts).
             // Verbose: keep continuity with what streamed.
-            const finalText = (concise
+            let finalText = concise
                 ? (response.result || accumulated)
-                : (accumulated || response.result)) || this.emptyOutputText(response);
+                : (accumulated || response.result);
             // Briefer gets the REAL agent text only — never the UI placeholder
             // ("本轮未启动 agent 任务" is not an assistant message).
             briefFinalText = response.result || accumulated;
+            // Durable-source last resort: Prime's per-internal-run agent_end can
+            // leave the event-derived result empty while the reply was already
+            // persisted to the session JSONL (P4: the jsonl is the source of
+            // truth). Adopt only an assistant message written by THIS run, so
+            // an older turn's reply is never recycled into an empty one.
+            if (!finalText) {
+                const durable = await this.readDurableAssistantTextSince(this.runStartedAt);
+                if (durable) {
+                    finalText = durable;
+                    briefFinalText = briefFinalText || durable;
+                }
+            }
+            if (!finalText) finalText = this.emptyOutputText(response);
 
             // Finalize the streaming card: markdown via Obsidian's renderer,
             // tool-trace lines preserved above the final text, action buttons.

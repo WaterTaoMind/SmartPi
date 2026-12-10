@@ -127,6 +127,15 @@ const onPrompt = (message) => {
         emit({ type: 'agent_start' }, 5000);
         delta('S', 5100);
         end('S-answer', 5200);
+    } else if (message.indexOf('scenario:emptycontinuation') === 0) {
+        // Real answer arrives ONLY via agent_end.messages (no text deltas);
+        // a trailing internal run then ends with an EMPTY snapshot. Prime
+        // emits one agent_end per internal run, so the empty one must not
+        // overwrite the real answer (2026-12-10 reply-visibility fix).
+        emit({ type: 'agent_start' }, 30);
+        end('A-in-agent-end', 80);
+        emit({ type: 'agent_start' }, 120);
+        end('', 160);
     } else if (message.indexOf('scenario:compactprobe') === 0) {
         // PROBE (never asserted): does compaction_end-without-continue
         // exist? If the fork never emits it, the request hangs here by
@@ -263,7 +272,7 @@ async function withTimeout(promise, ms, label) {
 }
 
 // Six scenarios, concurrent — each pins its own child pid.
-const [trail, quiet, slow, silent, orphan, probe, busyRef, slate, emptyRep] = await Promise.all([
+const [trail, quiet, slow, silent, orphan, probe, busyRef, slate, emptyRep, emptyCont] = await Promise.all([
     drive('trail', 60),
     drive('quiet', 60),
     drive('slowstart', 60),
@@ -273,6 +282,7 @@ const [trail, quiet, slow, silent, orphan, probe, busyRef, slate, emptyRep] = aw
     drive('busyrefuse', 60),
     drive('slate', 60),
     drive('emptyreply', 60),
+    drive('emptycontinuation', 60),
 ]);
 
 // T-trail: trailing message_end/turn_end/empty-queue/setStatus must not
@@ -355,6 +365,13 @@ const okEmptyRep = emptyR.resolutions === 1 && emptyR.lastText === ''
     && emptyR.emptyReason === 'no-text';
 emptyRep.shutdown();
 
+// T-emptycontinuation: a later EMPTY internal-run snapshot must not erase the
+// answer that arrived in an earlier agent_end (Prime: one end per internal run).
+await withTimeout(emptyCont.done, 15000, 'emptycontinuation resolve');
+const emptyContR = emptyCont.result();
+const okEmptyCont = emptyContR.resolutions === 1 && emptyContR.lastText === 'A-in-agent-end';
+emptyCont.shutdown();
+
 const checks = [
     ['trailing-events-settle', okTrail, `result=${JSON.stringify(trailR)}`],
     ['quiet-prompt-watchdog', okQuiet, `result=${JSON.stringify(quietR)} ackDt=${quietDt}`],
@@ -363,6 +380,7 @@ const checks = [
     ['orphan-drops-silently', okOrphan, `result=${JSON.stringify(orphanR)} postChunks=${postChunks.length}`],
     ['late-run-not-stolen-by-watchdog', okSlate, `result=${JSON.stringify(slateR)}`],
     ['empty-reply-reported-as-failure', okEmptyRep, `result=${JSON.stringify(emptyR)}`],
+    ['empty-continuation-keeps-answer', okEmptyCont, `result=${JSON.stringify(emptyContR)}`],
     ['busy-refusal-requeues-as-follow-up', okBusyRef,
         `result=${JSON.stringify(busyR)} followUp=${!!busyFollowUp} cmds=${JSON.stringify(busyIo.map((r) => r.cmd.type))} notifies=${JSON.stringify(busyRef.notifies)}`],
 ];
