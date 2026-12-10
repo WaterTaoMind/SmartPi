@@ -156,12 +156,18 @@ export class LLMSettingTab extends PluginSettingTab {
                     await this.plugin.saveSettings();
                 }));
 
+        const nativePele = this.plugin.usesNativePele();
         new Setting(containerEl)
             .setName('Mermaid 图表渲染')
-            .setDesc('仅为本 vault 预置 Obsidian 的 Mermaid trust（写作 mermaid-vault-trust），不修改其他插件或全局设置。关闭后恢复 Obsidian 自带的图表授权提示；新卡即时生效，旧卡可点「重试渲染」。')
+            .setDesc(nativePele
+                ? 'Obsidian 1.15+ 使用原生 Pele 渲染（跟随本 vault 主题，内置缩放/平移）；已移除授权 guard，无需写入 trust。'
+                : '仅为本 vault 预置 Obsidian 的 Mermaid trust（写作 mermaid-vault-trust），不修改其他插件或全局设置。关闭后恢复 Obsidian 自带的图表授权提示；新卡即时生效，旧卡可点「重试渲染」。')
+            .setDisabled(nativePele)
             .addToggle(toggle => toggle
-                .setValue(this.plugin.settings.brieferMermaidTrust !== false)
+                .setValue(nativePele || this.plugin.settings.brieferMermaidTrust !== false)
+                .setDisabled(nativePele)
                 .onChange(async (value) => {
+                    if (nativePele) return;
                     this.plugin.settings.brieferMermaidTrust = value;
                     await this.plugin.saveSettings();
                     if (!this.plugin.applyMermaidTrustSetting()) {

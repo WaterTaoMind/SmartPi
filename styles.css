@@ -2857,7 +2857,8 @@ body {
   margin-top: 6px;
 }
 
-.briefer-inline-diagram-retry {
+.briefer-inline-diagram-retry,
+.briefer-inline-diagram-expand {
   font-size: calc(11.5px * var(--llm-font-scale, 1));
   padding: 2px 8px;
   border-radius: 4px;
@@ -2867,8 +2868,26 @@ body {
   cursor: pointer;
 }
 
-.briefer-inline-diagram-retry:hover {
+.briefer-inline-diagram-retry:hover,
+.briefer-inline-diagram-expand:hover {
   border-color: var(--interactive-accent);
+}
+
+/* Thin fullscreen wrapper: the native Pele svg is cloned into an Obsidian
+   Modal and fitted to the viewport. No second theme/zoom engine. */
+.modal.smartpi-diagram-modal {
+  width: min(94vw, 1600px);
+  max-width: 94vw;
+}
+
+.smartpi-diagram-modal .smartpi-diagram-modal-host {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: calc(100vh - 160px);
+  min-height: 240px;
+  overflow: auto;
+  background: var(--background-primary);
 }
 
 .briefer-inline-diagram-source {

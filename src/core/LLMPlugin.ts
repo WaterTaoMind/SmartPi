@@ -11,7 +11,7 @@ import { buildTaskRows, formatStatusBar, TaskBoardRows, TaskSnapshot } from '../
 import { TaskBoardModal } from '../ui/TaskBoardModal';
 import { configureLogger } from '../utils/smartLogger';
 import { BrieferBridge } from '../briefer/smartpi/BrieferBridge';
-import { applyMermaidTrust } from '../utils/mermaidTrust';
+import { applyMermaidTrust, hasPeleRenderer } from '../utils/mermaidTrust';
 
 /** One SmartPi panel = one native right-sidebar tab = one agent process. */
 export interface SmartPiPanel {
@@ -71,9 +71,11 @@ export class LLMPlugin extends Plugin {
     async onload() {
         await this.loadSettings();
         // Vault-scoped Mermaid trust (visible setting, default on). Applied
-        // before any Briefer card can render so the first one never flashes
-        // Obsidian's guard.
-        this.applyMermaidTrustSetting();
+        // once the workspace is ready: during `onload` the Pele engine module
+        // may not be in the document yet on 1.15, and a missed probe would
+        // write the dead 1.14 trust flag. Layout-ready still precedes any
+        // Briefer card, so the 1.14 guard never flashes on the first one.
+        this.app.workspace.onLayoutReady(() => this.applyMermaidTrustSetting());
 
         this.styleManager = new StyleManager();
         this.sessionStore = new SessionStore(this);
@@ -214,13 +216,27 @@ export class LLMPlugin extends Plugin {
     }
 
     /**
- * Materialize the visible Mermaid setting into Obsidian's vault-scoped
- * `mermaid-vault-trust` flag. Returns false only when the running Obsidian
- * predates `App.saveLocalStorage` (1.8.7) — callers must not claim success.
- */
-applyMermaidTrustSetting(): boolean {
-    return applyMermaidTrust(this.app, this.settings.brieferMermaidTrust !== false);
-}
+     * Materialize the visible Mermaid setting.
+     *
+     * On Obsidian 1.15+ (Pele, detected by `window.pele`) there is no guard
+     * and no trust flag: nothing is written, and a stale 1.14 flag is removed.
+     * On 1.14 and older this writes the vault-scoped `mermaid-vault-trust`
+     * flag; it returns false only when the build predates
+     * `App.saveLocalStorage` (1.8.7) — callers must not claim success.
+     */
+    applyMermaidTrustSetting(): boolean {
+        return applyMermaidTrust(
+            this.app,
+            this.settings.brieferMermaidTrust !== false,
+            window,
+            document,
+        );
+    }
+
+    /** True when Obsidian 1.15+'s native Pele renderer is live. */
+    usesNativePele(): boolean {
+        return hasPeleRenderer(window, document);
+    }
 
 async saveSettings() {
         await this.saveData(this.settings);

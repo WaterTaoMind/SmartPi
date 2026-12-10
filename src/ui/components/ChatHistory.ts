@@ -1,7 +1,8 @@
 import { ChatMessage, ExtensionUIDialogRequest, ExtensionUIDialogResponse } from '../../core/types';
 import { UserIcon, ChatbotIcon } from '../../constants/icons';
-import { App, Component, MarkdownRenderer, Notice } from 'obsidian';
+import { App, Component, MarkdownRenderer, Modal, Notice } from 'obsidian';
 import { mimeToExtension, splitDataUrl } from '../../core/imageInput';
+import { hasPeleRenderer } from '../../utils/mermaidTrust';
 import { mermaidFallbackOutline, normalizeMermaidCode } from '../../briefer/core';
 import type { BrieferCardRenderModel } from '../../briefer/core';
 
@@ -1568,8 +1569,102 @@ export class ChatHistory {
             status = await this.tryRenderMermaid(el, code, messageId, token);
             if (this.brieferRenderTokens.get(messageId) !== token) return;
         }
-        if (status === 'ok') return;
+        if (status === 'ok') {
+            this.mountDiagramControls(el);
+            return;
+        }
         this.renderBrieferDiagramFallback(el, code, messageId, token, status);
+    }
+
+    /**
+     * The diagram's own svg. Pele (Obsidian 1.15+) marks its root svg with
+     * `class="pele ..."`; ≤1.14 keeps `.mermaid` / `.mermaid-wrapper`. Never a
+     * bare `svg`: parse-error UIs carry a copy-button icon svg.
+     */
+    private diagramSvg(el: HTMLElement): SVGSVGElement | null {
+        return el.querySelector(
+            'svg.pele, .mermaid svg, .mermaid-wrapper svg'
+        ) as SVGSVGElement | null;
+    }
+
+    /** Parse errors: Pele renders `.pele-error`; legacy keeps a <pre>. */
+    private diagramHasError(el: HTMLElement): boolean {
+        if (el.querySelector('.pele-error')) return true;
+        const pre = el.querySelector('pre.language-mermaid');
+        return !!pre && /Error parsing Mermaid diagram/i.test(pre.textContent || '');
+    }
+
+    /**
+     * Native Pele controls (Obsidian 1.15+). Obsidian's own post-processor
+     * enables zoom/pan for reading-view diagrams; diagrams rendered through
+     * `MarkdownRenderer.render` into a plugin host do not get that wiring, so
+     * the host asks Pele for its own controller (`pele.enableZoom`) instead of
+     * building a second zoom engine. Pele has zoom/pan but no fullscreen
+     * entry, so a thin "展开大图" wrapper clones the native svg into an
+     * Obsidian Modal (fit-to-screen) — theme and zoom stay Pele's.
+     */
+    private mountDiagramControls(el: HTMLElement): void {
+        const svg = this.diagramSvg(el);
+        if (!svg || !hasPeleRenderer(window, document)) return;
+        const container = (svg.closest('.mermaid') as HTMLElement | null) || el;
+        const pele = (window as unknown as {
+            pele?: { enableZoom?: (target: Element, options?: unknown) => unknown };
+        }).pele;
+        if (
+            container.dataset.peleZoom !== 'on'
+            && typeof pele?.enableZoom === 'function'
+        ) {
+            try {
+                pele.enableZoom(container, { always: true });
+                container.dataset.peleZoom = 'on';
+            } catch (error) {
+                console.warn('[SmartPi briefer] Pele zoom unavailable:', error);
+            }
+        }
+        if (el.querySelector('.briefer-inline-diagram-expand')) return;
+        const actions = el.createDiv({ cls: 'briefer-inline-diagram-actions' });
+        const expand = actions.createEl('button', {
+            cls: 'briefer-inline-diagram-expand',
+            text: '展开大图',
+        });
+        expand.addEventListener('click', (event) => {
+            event.stopPropagation();
+            this.openDiagramFullscreen(el);
+        });
+    }
+
+    /** Clone the live native svg into a Modal; Pele keeps theme + zoom. */
+    private openDiagramFullscreen(cardEl: HTMLElement): void {
+        const svg = this.diagramSvg(cardEl);
+        if (!svg) return;
+        const modal = new Modal(this.host.app);
+        modal.modalEl.addClass('smartpi-diagram-modal');
+        const body = modal.contentEl.createDiv({ cls: 'smartpi-diagram-modal-host' });
+        const clone = svg.cloneNode(true) as SVGSVGElement;
+        clone.style.width = 'auto';
+        // Fit-to-screen in both directions: a tall diagram grows to the
+        // modal height (aspect preserved by the viewBox), a wide one is
+        // capped at 100% width. Zoom/pan remain Pele's.
+        clone.style.height = '100%';
+        clone.style.maxWidth = '100%';
+        clone.style.maxHeight = '100%';
+        clone.style.display = 'block';
+        clone.style.margin = '0 auto';
+        body.appendChild(clone);
+        modal.open();
+        // Fit-to-screen first, then hand zoom/pan back to Pele (native). The
+        // timeout lets Obsidian finish laying the modal out (a 0-width host
+        // would still work with `always`, but Pele measures the fitted svg).
+        window.setTimeout(() => {
+            const pele = (window as unknown as {
+                pele?: { enableZoom?: (target: Element, options?: unknown) => unknown };
+            }).pele;
+            try {
+                pele?.enableZoom?.(body, { always: true });
+            } catch (error) {
+                console.warn('[SmartPi briefer] Pele zoom unavailable in modal:', error);
+            }
+        });
     }
 
     private async tryRenderMermaid(
@@ -1592,17 +1687,18 @@ export class ChatHistory {
         }
         for (let attempt = 0; attempt < 40; attempt++) {
             if (this.brieferRenderTokens.get(messageId) !== token) return 'failed';
-            // Success = the DIAGRAM's own svg (`.mermaid` wrapper in Obsidian
-            // 1.14.5). Never a bare `svg`: the parse-error <pre> carries a
-            // copy-button icon svg, which would fake a successful render.
-            if (el.querySelector('.mermaid svg, .mermaid-wrapper svg')) return 'ok';
+            // Success = the DIAGRAM's own svg. Pele (1.15+) is `svg.pele`;
+            // legacy is `.mermaid` / `.mermaid-wrapper` (1.14). Never a bare
+            // `svg`: parse-error UIs carry a copy-button icon svg.
+            if (this.diagramSvg(el)) return 'ok';
             // Obsidian's own trust guard — do not pretend we rendered.
             if (el.querySelector('.mermaid-wrapper.is-guarded')) return 'guarded';
-            const error = el.querySelector('pre.language-mermaid');
-            if (error && /Error parsing Mermaid diagram/i.test(error.textContent || '')) return 'failed';
+            // Pele paints `.pele-error` synchronously; fail fast so the one
+            // automatic retry (and fallback) are not delayed by the poll.
+            if (this.diagramHasError(el)) return 'failed';
             await new Promise((resolve) => window.setTimeout(resolve, 100));
         }
-        if (el.querySelector('.mermaid svg, .mermaid-wrapper svg')) return 'ok';
+        if (this.diagramSvg(el)) return 'ok';
         return el.querySelector('.mermaid-wrapper.is-guarded') ? 'guarded' : 'failed';
     }
 

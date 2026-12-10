@@ -179,6 +179,43 @@ check('no-op when the flag already matches (no repeated repaint)', () => {
     assert.deepEqual(app.events, []);
 });
 
+// Pele (Obsidian 1.15+) — capability probe, not a version string.
+const peleWindow = { pele: { render() {}, enableZoom() {} } };
+
+check('Pele is detected by capability', () => {
+    assert.equal(core.detectMermaidRenderer(peleWindow), 'pele');
+    assert.equal(core.hasPeleRenderer(peleWindow), true);
+    assert.equal(core.detectMermaidRenderer({}), 'legacy');
+    assert.equal(core.detectMermaidRenderer(undefined), 'legacy');
+    assert.equal(core.hasPeleRenderer({ pele: {} }), false, 'a bare object is not the renderer');
+});
+
+check('the Pele engine script is an early capability signal (pre-window.pele)', () => {
+    const doc = { querySelector: (sel) => (sel.includes('pele.min.js') ? {} : null) };
+    assert.equal(core.detectMermaidRenderer({}, doc), 'pele');
+    const app = fakeApp();
+    assert.equal(core.applyMermaidTrust(app, true, {}, doc), true);
+    assert.equal(app.store.has('mermaid-vault-trust'), false, 'onload wrote trust before Pele global landed');
+});
+
+check('1.15+ Pele never writes trust and clears a stale 1.14 flag', () => {
+    const fresh = fakeApp();
+    assert.equal(core.applyMermaidTrust(fresh, true, peleWindow), true);
+    assert.equal(fresh.store.has('mermaid-vault-trust'), false, 'Pele path wrote trust');
+    assert.deepEqual(fresh.events, [], 'Pele path repainted for nothing');
+
+    const stale = fakeApp(true);
+    assert.equal(core.applyMermaidTrust(stale, true, peleWindow), true);
+    assert.equal(stale.store.has('mermaid-vault-trust'), false, 'stale trust survived on 1.15');
+    assert.deepEqual(stale.events, ['post-processor-change']);
+});
+
+check('legacy path is unchanged (trust still written on 1.14)', () => {
+    const app = fakeApp();
+    assert.equal(core.applyMermaidTrust(app, true, {}), true);
+    assert.equal(app.store.get('mermaid-vault-trust'), true);
+});
+
 // ---------------------------------------------------------------------------
 // Source contract: native Markdown, no bespoke parser / new dependency
 // ---------------------------------------------------------------------------
@@ -192,11 +229,20 @@ check('summary + explanation use the Obsidian Markdown renderer', () => {
 });
 
 check('diagram success is asserted by the diagram svg, not any svg', () => {
-    // The parse-error <pre> contains a copy-button icon svg — a bare
-    // querySelector('svg') would report a broken diagram as rendered.
-    assert.ok(chatSource.includes(".mermaid svg, .mermaid-wrapper svg"), 'success check is not scoped to the diagram');
-    assert.ok(!chatSource.includes("el.querySelector('svg')"), 'bare svg selector would match the copy icon');
-    assert.ok(chatSource.includes('is-guarded'), 'guard state not detected');
+    // The parse-error UIs carry icon svgs — a bare querySelector('svg')
+    // would report a broken diagram as rendered.
+    assert.ok(chatSource.includes('svg.pele'), 'Pele root svg is not part of the success check');
+    assert.ok(chatSource.includes(".mermaid svg, .mermaid-wrapper svg"), 'legacy success check was dropped');
+    assert.ok(!chatSource.includes("el.querySelector('svg')"), 'bare svg selector would match an icon');
+    assert.ok(chatSource.includes('is-guarded'), 'legacy guard state not detected');
+    assert.ok(chatSource.includes('pele-error'), 'Pele parse-error UI not detected');
+});
+
+check('thin fullscreen wrapper clones the native svg (no second engine)', () => {
+    assert.ok(chatSource.includes("text: '展开大图'"), 'fullscreen entry missing');
+    assert.ok(chatSource.includes('cloneNode(true)'), 'native svg is not cloned into the modal');
+    assert.ok(chatSource.includes('enableZoom'), 'Pele native zoom is not reused');
+    assert.ok(!chatSource.includes('themeVariables'), 'custom Mermaid themeVariables are forbidden');
 });
 
 check('no new Markdown/Mermaid dependency', () => {
