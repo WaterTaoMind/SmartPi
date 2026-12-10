@@ -40,9 +40,20 @@ export class TurnCapture {
         return this.closed;
     }
 
-    /** The session id can become known only after the agent spawns. */
+    /**
+     * The session id can become known only after the agent spawns. A run that
+     * starts on a brand-new Prime conversation captures the plugin's
+     * `obsidian-<uuid>` placeholder; Prime then switches to the real session
+     * UUID, so the real id must replace the placeholder. Keeping the
+     * placeholder would store the Briefer state under an id no panel ever
+     * binds to (the card disappears on reload and live updates are dropped).
+     */
     setConversationId(value: string | null): void {
-        if (!this.conversationId && value) this.conversationId = value;
+        if (!value) return;
+        if (!this.conversationId
+            || (this.conversationId.startsWith('obsidian-') && value !== this.conversationId)) {
+            this.conversationId = value;
+        }
     }
 
     /** A steer/follow-up user message belongs to the same turn. */
