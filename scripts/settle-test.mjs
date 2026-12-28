@@ -11,21 +11,14 @@
  * (JSON events on stdout, commands recorded to a file from stdin).
  *
  * Fake-agent plumbing: the scenario is encoded in the prompt MESSAGE and all
- * child-side logging goes to one fixed file — never env vars. Env would be
+ * child-side logging goes to one per-test file — never env vars. Env would be
  * poisoned: PiAgentService caches the login-shell env (getLoginShellEnv),
  * whose capture inherits this harness's environment, so env-provided
  * scenario/log knobs from the first spawn leak into every later one.
  *
- * Scenarios run CONCURRENTLY (each pins its command stream by child pid),
- * total runtime well under 30s. Expected stdout:
- *   PASS trailing-events-settle
- *   PASS quiet-prompt-watchdog
- *   PASS slow-start-no-early-fire
- *   PASS run-silence-warns
- *   PASS orphan-drops-silently
- *   INFO compaction-probe=<resolved|hung>   (probe only: documents whether
- *     compaction_end-without-continue exists in the wild; never fails)
- * exit 0 only when all five PASS hold.
+ * Scenarios run concurrently. --child-demo runs just the live-child case.
+ * The no-continuation compaction probe is reported separately, never counted
+ * as a passing assertion. Exit 0 only when all verified behaviors pass.
  */
 import { build } from 'esbuild';
 import Module, { createRequire } from 'node:module';
@@ -39,8 +32,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // --- Bundle the service under test (obsidian stubbed at require time) ---
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpi-settle-'));
-const ioLog = '/tmp/smartpi-settle-harness-io.log';
-fs.rmSync(ioLog, { force: true });
+const ioLog = path.join(tmp, 'io.log');
 const entry = path.join(tmp, 'entry.ts');
 fs.writeFileSync(entry,
     `export { PiAgentService } from ${JSON.stringify(path.join(ROOT, 'src', 'services', 'PiAgentService.ts'))};\n`);
@@ -64,13 +56,13 @@ Module._load = function (request, ...rest) {
 const { PiAgentService } = createRequire(bundlePath)(bundlePath);
 
 // --- Fake RPC agent: scenario comes from the prompt message; stdin
-//     commands are journaled to a fixed file tagged with the child pid. ---
+//     commands are journaled to a per-test file tagged with the child pid. ---
 const fakeAgent = path.join(tmp, 'fake-agent.cjs');
 fs.writeFileSync(fakeAgent, `#!/usr/bin/env node
 'use strict';
 const fs = require('fs');
 const readline = require('readline');
-const IO = '/tmp/smartpi-settle-harness-io.log';
+const IO = ${JSON.stringify(ioLog)};
 const record = (o) => fs.appendFileSync(IO, JSON.stringify(Object.assign({ pid: process.pid }, o)) + '\\n');
 record({ ev: 'born' });
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
@@ -93,7 +85,7 @@ const onPrompt = (message) => {
         emit({ type: 'session_action_update', actions: { steering: [], followUps: [] } }, 140);
         emit({ type: 'extension_ui_request', method: 'setStatus', statusKey: 'k', statusText: 's' }, 160);
     } else if (message.indexOf('scenario:quiet') === 0) {
-        // Pure ack, never a run: the no-run watchdog must resolve '' ~3s.
+        // Pure ack, never a run: the no-run watchdog must respect its minimum grace period.
     } else if (message.indexOf('scenario:slowstart') === 0) {
         // Slow hook: agent_start at 2.5s must still beat the 3s watchdog.
         emit({ type: 'agent_start' }, 2500);
@@ -136,6 +128,15 @@ const onPrompt = (message) => {
         end('A-in-agent-end', 80);
         emit({ type: 'agent_start' }, 120);
         end('', 160);
+    } else if (message.indexOf('scenario:children') === 0) {
+        // Sparser than the two-second settle window. An early snapshot
+        // and a later continuation belong to the same request.
+        emit({ type: 'agent_start' }, 10);
+        emit({ type: 'rlm_child_update', child: { id: 'worker', status: 'running' } }, 40);
+        end('waiting-for-worker', 80);
+        emit({ type: 'rlm_child_update', child: { id: 'worker', status: 'completed' } }, 3200);
+        emit({ type: 'agent_start' }, 3300);
+        end('worker-result', 3400);
     } else if (message.indexOf('scenario:compactprobe') === 0) {
         // PROBE (never asserted): does compaction_end-without-continue
         // exist? If the fork never emits it, the request hangs here by
@@ -271,7 +272,32 @@ async function withTimeout(promise, ms, label) {
     }
 }
 
-// Six scenarios, concurrent — each pins its own child pid.
+// Exercise the real PiAgentService, including process startup and JSONL framing.
+async function verifyChildGate(verbose) {
+    const task = await drive('children', 60);
+    try {
+        if (verbose) console.log('Fake Prime RPC  →  PiAgentService: child starts, parent emits agent_end');
+        await sleep(2550);
+        const pending = task.isBusy() && task.result().resolutions === 0;
+        if (verbose) console.log('After 2.55s of silence, still waiting for the child:', pending);
+        await withTimeout(task.done, 9000, 'child continuation');
+        const { resolutions, lastText } = task.result();
+        if (verbose) console.log('After the parent resumes:', JSON.stringify({ resolutions, lastText }));
+        return pending && resolutions === 1 && lastText === 'worker-result';
+    } finally {
+        task.shutdown();
+    }
+}
+
+if (process.argv.includes('--child-demo')) {
+    const ok = await verifyChildGate(true);
+    console.log(ok ? 'PASS live-child-blocks-early-settle' : 'FAIL live-child-blocks-early-settle');
+    fs.rmSync(tmp, { recursive: true, force: true });
+    process.exit(ok ? 0 : 1);
+}
+
+// Each scenario pins its own child pid.
+const childGate = verifyChildGate(false);
 const [trail, quiet, slow, silent, orphan, probe, busyRef, slate, emptyRep, emptyCont] = await Promise.all([
     drive('trail', 60),
     drive('quiet', 60),
@@ -292,8 +318,6 @@ const trailR = trail.result();
 const okTrail = trailR.resolutions === 1 && trailR.lastText === 'A';
 trail.shutdown();
 
-// T-quiet: pure ack resolves '' at ~3s via the no-run watchdog
-// (latency from prompt receipt — cold start is excluded, see drive).
 // T-quiet: a pure ack (no run) still resolves '' — but only after the
 // NO_RUN_MIN_TOTAL_MS floor (20s), not after the old 3s.
 await withTimeout(quiet.done, 45000, 'quiet resolve');
@@ -373,6 +397,7 @@ const okEmptyCont = emptyContR.resolutions === 1 && emptyContR.lastText === 'A-i
 emptyCont.shutdown();
 
 const checks = [
+    ['live-child-blocks-early-settle', await childGate, 'parent finalized before the child returned or lost its result'],
     ['trailing-events-settle', okTrail, `result=${JSON.stringify(trailR)}`],
     ['quiet-prompt-watchdog', okQuiet, `result=${JSON.stringify(quietR)} ackDt=${quietDt}`],
     ['slow-start-no-early-fire', okSlow, `result=${JSON.stringify(slowR)} ackDt=${slowDt}`],
@@ -395,5 +420,4 @@ for (const [name, ok, detail] of checks) {
 }
 console.log(`INFO compaction-probe=${probeOutcome}`);
 fs.rmSync(tmp, { recursive: true, force: true });
-fs.rmSync(ioLog, { force: true });
 process.exit(failed ? 1 : 0);

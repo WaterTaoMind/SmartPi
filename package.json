@@ -1,14 +1,20 @@
 {
   "name": "smartpi",
   "version": "0.1.0",
-  "description": "SmartPi — Pi coding agent as an Obsidian plugin (Pi-only fork)",
+  "description": "Run parallel Pi agent sessions in Obsidian, track their outputs and review decisions.",
   "main": "main.js",
   "scripts": {
     "dev": "node esbuild.config.mjs",
     "build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
-    "dev:obsidian": "./scripts/dev/obsidian-cdp.sh"
+    "test": "node scripts/test.mjs",
+    "demo": "node scripts/test.mjs --demo"
   },
-  "keywords": [],
+  "keywords": [
+    "obsidian-plugin",
+    "pi-agent",
+    "coding-agents",
+    "human-in-the-loop"
+  ],
   "author": "hui zhong <133621662+WaterTaoMind@users.noreply.github.com>",
   "license": "MIT",
   "devDependencies": {
@@ -40,5 +46,10 @@
     "react": "^18.3.1",
     "shell-escape": "^0.2.0",
     "ts-node": "^10.9.2"
-  }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WaterTaoMind/SmartPi.git"
+  },
+  "private": true
 }

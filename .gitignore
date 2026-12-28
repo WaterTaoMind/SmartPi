@@ -4,3 +4,20 @@ main.js
 # installed plugin can resolve <manifest.dir>/prompts (2026-12-09).
 /prompts/
 .DS_Store
+
+# Local vault data, agent sessions and generated files
+/.obsidian/
+/.pi/
+/.pi-sessions/
+/.prime/
+/.smartpi/
+/AgentOutputs/
+/data.json
+/--session-id/
+*.log
+*.jsonl
+*.db
+*.db-*
+.env
+.env.*
+pnpm-lock.yaml

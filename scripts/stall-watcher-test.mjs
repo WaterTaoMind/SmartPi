@@ -38,8 +38,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // --- Bundle the service under test (obsidian stubbed at require time) ---
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpi-stall-'));
-const ioLog = '/tmp/smartpi-stall-harness-io.log';
-fs.rmSync(ioLog, { force: true });
+const ioLog = path.join(tmp, 'io.log');
 const entry = path.join(tmp, 'entry.ts');
 fs.writeFileSync(entry,
     `export { PiAgentService } from ${JSON.stringify(path.join(ROOT, 'src', 'services', 'PiAgentService.ts'))};\n` +
@@ -64,13 +63,13 @@ Module._load = function (request, ...rest) {
 const { PiAgentService, friendlyAgentError } = createRequire(bundlePath)(bundlePath);
 
 // --- Fake RPC agent: scenario comes from the prompt message; stdin
-//     commands are journaled to a fixed file tagged with the child pid. ---
+//     commands are journaled to a per-test file tagged with the child pid. ---
 const fakeAgent = path.join(tmp, 'fake-agent.cjs');
 fs.writeFileSync(fakeAgent, `#!/usr/bin/env node
 'use strict';
 const fs = require('fs');
 const readline = require('readline');
-const IO = '/tmp/smartpi-stall-harness-io.log';
+const IO = ${JSON.stringify(ioLog)};
 const record = (o) => fs.appendFileSync(IO, JSON.stringify(Object.assign({ pid: process.pid }, o)) + '\\n');
 record({ ev: 'born' });
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
@@ -215,5 +214,4 @@ for (const [name, ok, detail] of checks) {
     }
 }
 fs.rmSync(tmp, { recursive: true, force: true });
-fs.rmSync(ioLog, { force: true });
 process.exit(failed ? 1 : 0);
