@@ -1,73 +1,89 @@
-# SmartPi
+# SmartPi — Agent Host for a Personal Knowledge Workbench
 
-**Obsidian 桌面端的个人 Agent 工作台**
+**个人 Agent 工作台的 Agent Host 层。**
 
-An Obsidian workspace for running long tasks in parallel and reviewing their results.
+SmartPi 向下接入 Pi/Prime Agent Runtime，向上接入 Obsidian 中的知识、任务和工作流，为个人知识工作提供异步委托、人工决策、上下文治理、证据与验收。Obsidian 是界面与知识层，不是产品边界；SmartPi 的核心是 Agent Host。
 
-SmartPi 让你在 Obsidian 中并行委托多个长任务。任务在后台运行时，你可以继续编辑笔记。回来后，任务总览优先列出需要你处理的事项。点击通知即可回到对应会话，核对产出并决定下一步。
+[系统架构与取舍](docs/architecture.md) · [任务完成判定实验](docs/child-liveness.md) · [本地安装与数据边界](docs/setup.md) · [脱敏示例](examples/README.md)
 
-[架构与取舍](docs/architecture.md) · [任务完成判定实验](docs/child-liveness.md) · [本地安装与数据边界](docs/setup.md)
+## 为什么做这个
+
+Coding Agent 已经在软件行业验证了能力；个人知识工作还需要解决另外几个问题：
+
+- 任务要能异步委托，离开后还能继续、恢复和验收；
+- 上下文要来自个人知识库，而不是每次重新粘贴；
+- 长任务要能被人监督：什么时候需要决策、什么时候是假完成、哪些文件属于这次执行；
+- Agent 的产出速度通常超过人的理解带宽，需要一层“认知卸载”。
+
+SmartPi 不重新造 Agent 循环。它复用 Pi/Prime 的推理、工具调用和会话管理，把精力放在 Agent 与个人知识工作之间的 Host 层。
+
+## 系统结构
+
+```
+Obsidian 知识库：笔记、Skills、Protocols、TaskNotes、证据
+        │
+        ▼
+SmartPi — Agent Host
+  任务委托 / 会话恢复 / 通知 / 产出归属 / 任务完成判定
+  Briefer — 独立生成摘要、图示与下一步建议
+        │  JSONL RPC
+        ▼
+Pi / Prime Agent Runtime
+  模型循环 / 工具调用 / 扩展 / 会话 JSONL
+```
+
+三层：
+
+- **Agent Host**：RPC 生命周期、任务/会话管理、通知与恢复。
+- **Personal Agent Environment**：知识上下文（`@note` / `@note:full`）、Skills、Protocols、TaskNotes、证据。
+- **Agent Workflows**：阅读研究、知识整理、邮件自动化、软件开发等。
+
+SmartPi 仓库实现 Agent Host 和 Briefer；Obsidian 中的笔记、Skills、Protocols、TaskNotes 属于工作环境，通常不在本仓库中。脱敏示例见 [examples/](examples/README.md)。
 
 ## 从委托到验收
 
 | 用户要做的事 | SmartPi 如何支持 |
 | --- | --- |
-| **给出上下文** | 输入 `@note` 发送当前笔记的路径、元数据和摘要。需要逐字处理时用 `@note:full`。 |
-| **并行推进任务** | 一个面板对应一个 Agent 进程。面板关闭后，正在执行的任务可在 Obsidian 内继续。遇到长时间无响应，工作台发出提醒，由用户决定是否停止。 |
-| **核对交付** | 从共享笔记库的变更中，只列出有本轮任务证据的 Markdown 文件。通知定位到发起任务的会话。 |
-| **决定下一步** | 可选的 Briefer 独立生成摘要、图示和下一步建议。点击建议只会填入输入框，用户确认后才发送。 |
+| 给出上下文 | `@note` 发送当前笔记的路径、元数据和摘要；`@note:full` 按需展开全文。 |
+| 异步推进任务 | 每个面板对应独立 Agent 进程；面板关闭后，应用运行期间任务继续执行并保留后台状态。 |
+| 核对交付 | 从文件变更中只列出有本轮任务证据的 Markdown 产物，避免把别人的输出误归给当前任务。 |
+| 决定下一步 | 可选的 Briefer 独立生成摘要、图示和下一步建议；建议只填入输入框，用户确认后才发送。 |
+| 回来继续 | 通知定位到原会话；原面板关闭时可打开同一会话的回放，避免重复发起任务。 |
 
-## 架构
+## 核心设计与取舍
 
-SmartPi 通过 JSONL RPC 连接 Pi 或 Prime。运行时负责推理、工具调用和会话记录。工作台跟踪每个任务的状态，将产出关联到对应会话。可选的 Briefer 独立生成决策简报，简报内容不会自动写回 Agent 上下文。
+- **复用成熟 Runtime，不重造 Agent 循环**：Pi/Prime 负责模型循环、工具、扩展和会话正文；SmartPi 负责 Host、上下文、任务和验收。Runtime 可以替换，个人知识和工作流层不变。
+- **任务完成不等于父 Agent 结束**：一个请求可能包含仍在运行的子任务；SmartPi 跟踪活跃子任务，受限地判断“完成”，避免提前把等待消息当结果。
+- **产出归属靠证据**：文件系统事件本身不能证明是谁写的；SmartPi 只列出有任务证据的产物，宁可漏列也不误归。
+- **Briefer 是独立层**：摘要和下一步建议不写回主 Agent 上下文；用户决定是否采用。这是认知卸载，不是自动接管。
+- **Obsidian 是界面与知识层**：复用它的编辑器、笔记库和图谱，而不是把产品做成一个孤立的聊天窗口。
 
-```mermaid
-flowchart TD
-    U["用户 · Obsidian 工作区"] -->|"委托、确认"| H["SmartPi · 多面板与任务总览"]
-    H <-->|"JSONL RPC"| R["Pi / Prime · Agent 运行时"]
-    R -->|"工具读写"| V["笔记库"]
-    R -->|"会话记录"| J["Session JSONL"]
-    J -->|"恢复与核对"| H
-    V -->|"文件变更"| H
-    H -->|"受限输入"| B["Briefer · 可选的独立模型调用"]
-    B -->|"简报与候选操作"| U
-```
+更多实现细节：[docs/architecture.md](docs/architecture.md)。
 
-- **执行与恢复** · [RPC 生命周期](src/services/PiAgentService.ts) · [会话索引](src/sessions/SessionIndex.ts) · [丢失回复时的回读](src/core/durableReply.ts)
-- **工作台** · [任务总览](src/ui/taskBoard.ts) · [产出归属](src/ui/runArtifacts.ts) · [笔记上下文](src/core/noteContext.ts)
-- **决策辅助** · [独立引擎](src/briefer/core/engine.ts) · [输入约束测试](scripts/briefer-input-contract-test.mjs) · [接入其他宿主](src/briefer/README.md)
-
-## 如何判断任务已经完成
-
-在 Prime 中，一个请求可能跨越多轮内部执行。即使父 Agent 已经发出 `agent_end`，子任务也可能仍在运行。
-
-一次调试中，子任务两次心跳相隔 **19 秒**，超过了宿主设定的 **2 秒** 静默窗口。界面提前将等待消息当成最终结果。SmartPi 现在跟踪活跃子任务，等它们全部结束后才启动静默计时。
-
-| 同一段模拟 RPC 事件 | 超过 2 秒时 | 用户最终收到 |
-| --- | --- | --- |
-| [按心跳重置计时器](https://github.com/WaterTaoMind/SmartPi/commit/7191c8759fe053cbc84a7c7695ebe9b287cb06ab) | 已结束 | `waiting-for-worker` |
-| [跟踪活跃子任务](https://github.com/WaterTaoMind/SmartPi/commit/5f49738bc277079a575463c5205b3a766852a2fa) | 仍在等待 | `worker-result`，交付一次 |
+## 演示与验证
 
 ```sh
 npm ci
 npm run demo
-```
-
-演示启动一个模拟 Prime 的本地子进程，通过标准输入输出驱动真实的 [PiAgentService](src/services/PiAgentService.ts)。用 3.2 秒的子任务复现超出静默窗口的情形。无需打开 Obsidian、安装 Agent 或配置模型密钥。[查看两版对照步骤](docs/child-liveness.md)
-
-## 运行与验证
-
-SmartPi 使用 TypeScript 开发，通过 esbuild 打包。默认使用 Pi，Prime 为实验性后端。
-
-当前版本已在 macOS、Node.js 24 和 npm 11 环境下通过生产构建与离线测试。另用 [Pi 1.11.0 的真实进程](scripts/pi-smoke.mjs)核对了会话 ID、状态和命令列表。
-
-```sh
-npm run build
 npm test
+npm run build
 ```
 
-实机运行需要另外配置本地 Agent 和模型。Agent 可以读写文件、执行命令并继承本机环境。建议先用隔离的测试环境和非敏感笔记库。Briefer 在新安装中默认关闭。详见[配置、权限与已知限制](docs/setup.md)。
+`npm run demo` 使用模拟 RPC 进程复现“父 Agent 结束但子任务仍在运行”的完成判定，不依赖 Obsidian 或模型密钥。测试覆盖任务状态、通知、产出归属、Briefer 输入边界与会话恢复；真实 Pi 检查见 [docs/setup.md](docs/setup.md)。
 
----
+## 当前状态与限制
 
-[MIT License](LICENSE) · [协作与验证约定](AGENTS.md)
+- 个人研究与产品原型，单用户、macOS、Node.js 24 / npm 11 验证；
+- Pi 是默认后端，Prime 为实验性后端；两者都在仓库之外；
+- Briefer 在新安装中默认关闭，需要本地 `llm` CLI 与模型配置；
+- 真实笔记库、Skills、Protocols、TaskNotes 不在本仓库；示例为合成数据；
+- 离线测试不能证明所有运行时版本、真实模型输出或桌面 UI 都正常。
+
+## 相关
+
+- 2026 年 SmartPi 是 2024–2026 年 LLM Plugin 产品线的当前代；LLM Plugin 保留在 [WaterTaoMind](https://github.com/WaterTaoMind) 的 `llm-plugin` 仓库。
+- 脱敏示例：[examples/README.md](examples/README.md)
+
+## License
+
+MIT
