@@ -1,4 +1,4 @@
-// SmartPi is a Pi-only plugin: types are scoped to the Pi coding agent.
+// Shared settings and messages for the Pi and Prime backends.
 
 import { DEFAULT_BRIEFER_SETTINGS } from '../briefer/core/settings';
 import type { BrieferSettings } from '../briefer/core/types';
@@ -74,7 +74,7 @@ export interface LLMPluginSettings {
     /**
      * Pre-authorize Obsidian's Mermaid rendering for THIS vault (Briefer
      * diagrams). Materialized as app.saveLocalStorage('mermaid-vault-trust');
-     * vault-scoped by Obsidian, never global. Default on, visibly switchable.
+     * vault-scoped by Obsidian, never global. Only changed on explicit opt-in.
      */
     brieferMermaidTrust: boolean;
 }
@@ -88,7 +88,7 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
         model: 'glm-5.3-flash',
         sessionDir: '',
         extensionsDir: '',
-        autoApproveProjectTrust: true,
+        autoApproveProjectTrust: false,
         maxSessionAgeHours: 24,
         attachCurrentNote: false,
         stallWarnSeconds: 300
@@ -101,8 +101,9 @@ export const DEFAULT_SETTINGS: LLMPluginSettings = {
         chatDisplayMode: 'concise',
         chatFontScale: 1
     },
-    briefer: { ...DEFAULT_BRIEFER_SETTINGS },
-    brieferMermaidTrust: true
+    // A second model may receive user text and deliverables. Require opt-in.
+    briefer: { ...DEFAULT_BRIEFER_SETTINGS, enabled: false },
+    brieferMermaidTrust: false
 };
 
 /**

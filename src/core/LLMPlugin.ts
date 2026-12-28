@@ -36,8 +36,7 @@ export interface ClosedPanelSnapshot extends TaskSnapshot {
 }
 
 /**
- * SmartPi — Pi-only Obsidian plugin.
- * Fork of the LLM integration plugin, reduced to the single Pi mode.
+ * SmartPi — desktop host for Pi and Prime RPC sessions.
  *
  * Multi-panel: the plugin registers one panel per `llm-view` tab (right
  * sidebar, Obsidian-native tab stack — no bespoke tab UI). Each panel owns a
@@ -70,12 +69,10 @@ export class LLMPlugin extends Plugin {
 
     async onload() {
         await this.loadSettings();
-        // Vault-scoped Mermaid trust (visible setting, default on). Applied
-        // once the workspace is ready: during `onload` the Pele engine module
-        // may not be in the document yet on 1.15, and a missed probe would
-        // write the dead 1.14 trust flag. Layout-ready still precedes any
-        // Briefer card, so the 1.14 guard never flashes on the first one.
-        this.app.workspace.onLayoutReady(() => this.applyMermaidTrustSetting());
+        // Leave existing vault trust untouched until the user opts in.
+        this.app.workspace.onLayoutReady(() => {
+            if (this.settings.brieferMermaidTrust) this.applyMermaidTrustSetting();
+        });
 
         this.styleManager = new StyleManager();
         this.sessionStore = new SessionStore(this);
@@ -227,7 +224,7 @@ export class LLMPlugin extends Plugin {
     applyMermaidTrustSetting(): boolean {
         return applyMermaidTrust(
             this.app,
-            this.settings.brieferMermaidTrust !== false,
+            this.settings.brieferMermaidTrust === true,
             window,
             document,
         );
@@ -238,9 +235,8 @@ export class LLMPlugin extends Plugin {
         return hasPeleRenderer(window, document);
     }
 
-async saveSettings() {
+    async saveSettings() {
         await this.saveData(this.settings);
-        this.applyMermaidTrustSetting();
         // Broadcast to every panel's service. Per-instance the service compares
         // against its OWN spawn snapshot (spawnedBackend/spawnedProvider/
         // spawnedModel) — never against a value read out of the just-mutated

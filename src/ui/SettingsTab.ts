@@ -148,7 +148,7 @@ export class LLMSettingTab extends PluginSettingTab {
 
         new Setting(containerEl)
             .setName('Enable Briefer')
-            .setDesc('每轮 assistant 回复后插入一张 inline 卡（摘要 + 结构图 + 3 条下一句建议）。关闭后停止生成新卡，已有卡保留为只读历史。')
+            .setDesc('开启后，独立的 llm 命令会将用户输入、最终答复和相关上下文发送给所选模型，生成摘要、图示与建议。关闭后保留已有卡片，只读显示。')
             .addToggle(toggle => toggle
                 .setValue(briefer.enabled)
                 .onChange(async (value) => {

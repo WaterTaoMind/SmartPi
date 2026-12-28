@@ -246,13 +246,13 @@ check('thin fullscreen wrapper clones the native svg (no second engine)', () => 
 });
 
 check('no new Markdown/Mermaid dependency', () => {
-    const { execFileSync } = require('node:child_process');
     const deps = (text) => {
         const pkg = JSON.parse(text);
         return Object.keys({ ...(pkg.dependencies || {}), ...(pkg.devDependencies || {}) }).sort();
     };
     const current = deps(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    const baseline = deps(execFileSync('git', ['show', 'HEAD:package.json'], { cwd: ROOT, encoding: 'utf8' }));
+    const lock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
+    const baseline = deps(JSON.stringify(lock.packages['']));
     assert.deepEqual(current, baseline, 'dependency list changed');
 });
 

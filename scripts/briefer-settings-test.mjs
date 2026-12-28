@@ -5,7 +5,7 @@
  * Asserts:
  * - exactly four user-facing fields: enabled / summaryModel / decisionModel /
  *   fallbackModel (no advanced knobs)
- * - defaults are the card's values (nemotron free ×2, agnes fallback)
+ * - the host requires opt-in before using a second model
  * - partial/legacy/invalid input normalizes to a complete object
  * - a JSON round-trip persists every field
  * - disable stops NEW generation, keeps existing cards visible and read-only
@@ -25,7 +25,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'smartpi-briefer-settings-'));
 const entry = path.join(tmp, 'entry.ts');
-fs.writeFileSync(entry, `export * from ${JSON.stringify(path.join(ROOT, 'src', 'briefer', 'core', 'index.ts'))};\n`);
+fs.writeFileSync(entry, `export * from ${JSON.stringify(path.join(ROOT, 'src', 'briefer', 'core', 'index.ts'))};\n` +
+    `export { DEFAULT_SETTINGS } from ${JSON.stringify(path.join(ROOT, 'src', 'core', 'types.ts'))};\n`);
 const outfile = path.join(tmp, 'briefer.cjs');
 await build({ entryPoints: [entry], bundle: true, platform: 'node', format: 'cjs', outfile, logLevel: 'silent', target: 'node16' });
 const core = require(outfile);
@@ -41,7 +42,14 @@ const GEMINI = 'gemini-3-8-flash';
 check('exactly four fields', () => {
     assert.deepEqual(Object.keys(D).sort(), ['decisionModel', 'enabled', 'fallbackModel', 'summaryModel']);
 });
-check('defaults match the task card', () => {
+check('a new vault does not opt into model calls or vault trust', () => {
+    const host = core.DEFAULT_SETTINGS;
+    assert.equal(core.shouldGenerateCard(host.briefer, 'c', 'm'), false);
+    assert.equal(host.brieferMermaidTrust, false);
+    assert.equal(host.piModeConfig.attachCurrentNote, false);
+    assert.equal(host.piModeConfig.autoApproveProjectTrust, false);
+});
+check('standalone engine defaults', () => {
     assert.equal(D.enabled, true);
     assert.equal(D.summaryModel, GEMINI);
     assert.equal(D.decisionModel, GEMINI);
