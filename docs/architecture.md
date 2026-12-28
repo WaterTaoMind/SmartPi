@@ -2,16 +2,16 @@
 
 [返回项目首页](../README.md)
 
-SmartPi 从一个问题出发：当人可以同时委托多个长任务时，工作台凭什么告诉用户「这件事做完了，这几个文件是它的产出，现在轮到你做决定」？
+多个任务并行运行时，工作台需要回答三个问题。任务何时真正完成？哪些文件属于这次执行？哪些决定需要用户确认？
 
 ## 1. 哪些状态由谁维护
 
-早期的 LLM 插件用自研 ReAct 循环探索工具调用和工作流。引入 Pi 后，如果宿主仍维护一份独立的推理过程、工具列表和会话正文，就要在中断、恢复、切换模型时同时修复两份状态。SmartPi 通过进程边界分工。
+每个 SmartPi 面板通过 JSONL RPC 连接独立的 Agent 进程。运行时维护模型循环、工具和会话正文，工作台根据事件更新任务视图。中断后恢复会话或切换模型时，工作台可以从运行时的会话记录重建视图，避免两份执行记录出现分歧。
 
 | 层 | 负责 | 实现 |
 | --- | --- | --- |
 | 运行时 | 模型循环、工具与扩展、会话正文 | 外部 `pi` 或实验性的 `prime-agent` 进程，经 JSONL RPC 通信 |
-| 宿主 | 面板、委托与排队、事件解释、通知、恢复 | [LLMPlugin](../src/core/LLMPlugin.ts) · [PiAgentService](../src/services/PiAgentService.ts) |
+| 宿主 | 面板、委托与排队、事件解释、通知、恢复 | [面板管理](../src/core/LLMPlugin.ts) · [PiAgentService](../src/services/PiAgentService.ts) |
 | 工作区 | 笔记引用、文件变更、会话入口、任务总览 | [SessionIndex](../src/sessions/SessionIndex.ts) · [SessionStore](../src/sessions/SessionStore.ts) · [taskBoard](../src/ui/taskBoard.ts) |
 | 决策辅助 | 独立生成与保存面向人的简报 | [Briefer 核心](../src/briefer/core/engine.ts) · [Obsidian 适配器](../src/briefer/smartpi/BrieferBridge.ts) |
 
